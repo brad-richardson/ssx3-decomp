@@ -128,6 +128,23 @@ pub fn front_buffered_frames() -> usize {
     front_buffered().unwrap_or(0)
 }
 
+/// Stereo frames currently in the pull ring (front-end logging).
+pub fn pull_ring_frames() -> usize {
+    PULLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |r| r.lock().unwrap_or_else(|e| e.into_inner()).len() / 2)
+}
+
+/// Stereo frames dropped at the pull ring cap so far (front-end logging).
+static DROPPED_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stereo frames dropped at the pull ring cap so far.
+pub fn dropped_frames() -> u64 {
+    DROPPED_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`Output::Pull`]: append the samples produced since the last call to
 /// `out` (interleaved stereo, 48 kHz). Returns the stereo frames appended.
 /// Call it from the front end's audio callback or once per presented frame;
@@ -286,6 +303,9 @@ impl Sink {
             if let Ok(mut q) = r.lock() {
                 if q.len() + s.len() <= RING_FRAMES * 2 {
                     q.extend(s.iter().copied());
+                } else if self.pulled {
+                    DROPPED_FRAMES
+                        .fetch_add((s.len() / 2) as u64, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
