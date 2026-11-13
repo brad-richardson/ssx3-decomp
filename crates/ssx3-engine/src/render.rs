@@ -53,9 +53,10 @@ pub(crate) fn install_renderer(
     r.set_anisotropy(anisotropy(s));
     r.set_options(gfx_options(s));
     ssx3_core::view::set_menu_aspect(menu_aspect(s));
-    // SSX3_RENDER_SIZE=WxH: render at that size, widened to its aspect.
+    // SSX3_RENDER_SIZE=WxH: render at that size (at SSX3_RESOLUTION of
+    // it), widened to its aspect.
     if let Some((w, h)) = render_size(s) {
-        r.set_output_size(Some((w, h)));
+        r.set_output_size(fixed_output_size(s));
         ssx3_ps2::frame_sink::set_view(w as f32 / h as f32, fov(s));
     } else if fov(s) != 1.0 {
         ssx3_ps2::frame_sink::set_view(0.0, fov(s));
@@ -341,8 +342,8 @@ pub fn resolution(s: &dyn Settings) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        game_screen, lensfx_visibility, menu_aspect, menu_rect, MenuAspect, GAME_GP,
-        MENU_FILL_HEIGHT,
+        fixed_output_size, game_screen, lensfx_visibility, menu_aspect, menu_rect, MenuAspect,
+        GAME_GP, MENU_FILL_HEIGHT,
     };
     use crate::Settings;
 
@@ -373,6 +374,37 @@ mod tests {
                 "{stored:?}"
             );
         }
+    }
+
+    fn fixed(size: &str, pct: Option<&str>) -> Option<(u32, u32)> {
+        let size = size.to_string();
+        let pct = pct.map(str::to_string);
+        let s = move |k: &str| match k {
+            "SSX3_RENDER_SIZE" => Some(size.clone()),
+            "SSX3_RESOLUTION" => pct.clone(),
+            _ => None,
+        };
+        fixed_output_size(&s)
+    }
+
+    #[test]
+    fn fixed_size_at_full_resolution_is_itself() {
+        assert_eq!(fixed("1920x1080", Some("100")), Some((1920, 1080)));
+        assert_eq!(fixed("1920x1080", None), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn fixed_size_scales_with_resolution() {
+        assert_eq!(fixed("1920x1080", Some("85")), Some((1632, 918)));
+        assert_eq!(fixed("1920x1080", Some("75")), Some((1440, 810)));
+        assert_eq!(fixed("1920x1080", Some("50")), Some((960, 540)));
+    }
+
+    #[test]
+    fn fixed_size_keeps_a_minimum() {
+        assert_eq!(fixed("100x100", Some("25")), Some((64, 64)));
+        assert_eq!(fixed("1920x1080", Some("200")), Some((3840, 2160)));
+        assert_eq!(fixed("nonsense", Some("75")), None);
     }
 
     /// A 16×16 query at (8, 8), light depth 1000, over a 64×64 Z buffer.
@@ -525,4 +557,16 @@ mod tests {
         cpu.bus.write32(0x0011_0000, 0x0047_d110);
         assert_eq!(game_screen(&cpu), Race);
     }
+}
+
+/// The fixed output size (`SSX3_RENDER_SIZE`) at `SSX3_RESOLUTION` of it:
+/// the size the renderer draws, before the front end scales the image to
+/// its surface. At 100 % this is the fixed size itself.
+pub fn fixed_output_size(s: &dyn Settings) -> Option<(u32, u32)> {
+    let (w, h) = render_size(s)?;
+    let k = resolution(s);
+    Some((
+        ((w as f32 * k).round() as u32).max(64),
+        ((h as f32 * k).round() as u32).max(64),
+    ))
 }

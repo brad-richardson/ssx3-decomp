@@ -601,6 +601,18 @@ impl Engine {
                     g.set_anisotropy(self.anisotropy());
                 }
             }
+            // A fixed render size does not follow the surface, so apply
+            // its scaled size directly (at 100 % it is the size itself).
+            "SSX3_RESOLUTION" | "SSX3_RENDER_SIZE" => {
+                if let Some(g) = self.gfx.as_ref() {
+                    match render::fixed_output_size(&*self.settings) {
+                        Some(size) => g.set_output_size(Some(size)),
+                        None => self.follow_surface(),
+                    }
+                } else {
+                    self.follow_surface();
+                }
+            }
             k if GFX_KEYS.contains(&k) => {
                 if let Some(g) = self.gfx.as_ref() {
                     g.set_options(self.gfx_options());
