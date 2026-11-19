@@ -400,7 +400,9 @@ impl Shared {
     /// Hand over frame `frame`'s depth (frames in order, each once).
     fn post_depth(&self, frame: u64, d: Option<Depth>) {
         let mut q = self.depth.lock().unwrap();
-        if q.len() == 4 {
+        // (Room from the frame the game takes, `depth_lag()` back, to the
+        // newest: 4 at 60 Hz.)
+        if q.len() as u64 >= ssx3_ps2::frame_sink::depth_lag() + 2 {
             let old = q.pop_front().unwrap().0;
             eprintln!("[gfx] depth of frame {old} dropped: not taken");
         }

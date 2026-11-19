@@ -341,9 +341,9 @@ pub fn on_frame(c: &mut Cpu) {
             t.0 += 1;
             t.2 += t0.elapsed().as_secs_f64() * 1e3;
         }
-        // The depth the light queries read below is the frame two before's,
-        // which the render thread reads back while it renders the previous
-        // frame: that one must have reached it.
+        // The depth the light queries read below is the frame `depth_lag()`
+        // before's, which the render thread reads back while it renders the
+        // frame after it: that one must have reached it.
         wait_delivered(n);
         finish_publish(c, SINK.lock().unwrap(), heads);
         return;
@@ -380,6 +380,12 @@ pub fn on_frame(c: &mut Cpu) {
     finish_publish(c, guard, heads);
 }
 
+/// How many frames back the light queries' depth is: the original two
+/// frames' time (2/60 s) at any tick rate, so 2 at 60 Hz, 4 at 120, 8 at 240.
+pub fn depth_lag() -> u64 {
+    (2 * crate::machine::vsync_hz() as u64).div_ceil(60)
+}
+
 /// Native mode, after a frame went to the sink: its chain heads (their
 /// kicks complete without running) and the depth for the light queries.
 fn finish_publish(
@@ -395,8 +401,8 @@ fn finish_publish(
         h.store(v as u64, Ordering::Release);
     }
     // (The light queries this frame's kick runs read the depth of the
-    // frame two before, the newest the render thread has surely read
-    // back: the same depth whatever the threads' timing.
+    // frame `depth_lag()` before, a fixed time back whatever the tick
+    // rate: the same depth whatever the threads' timing.
     // SSX3_DEPTH_SYNC=0: the latest instead.)
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let n = PUBLISHED.fetch_add(1, Ordering::Relaxed);
@@ -404,7 +410,7 @@ fn finish_publish(
     let depth = if *SYNC
         .get_or_init(|| ssx3_core::config::var("SSX3_DEPTH_SYNC").map_or(true, |v| v != "0"))
     {
-        n.checked_sub(2).and_then(|f| s.sink.depth_of(f))
+        n.checked_sub(depth_lag()).and_then(|f| s.sink.depth_of(f))
     } else {
         s.sink.depth()
     };
