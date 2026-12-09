@@ -200,6 +200,17 @@ fn shade(v: VOut) -> vec4<f32> {
     if ((flags & 1u) != 0u) {
         let uv = v.stq.xy / v.stq.z;
         var ts = textureSampleBias(tex, samp, uv, b.lod_bias);
+        if (b.pad1 > 0.0 && (flags & 256u) == 0u) {
+            // Lane knob SSX3_MENU_EDGE_AA (dco-menu-edges-1, output-only):
+            // widen the filter footprint over hard blended-sprite alpha
+            // edges (pause-menu chrome). 5-tap tent of pad1-texel radius.
+            let r = (b.pad1 * 0.5) / vec2<f32>(textureDimensions(tex));
+            ts = (ts
+                + textureSampleBias(tex, samp, uv + vec2<f32>(r.x, 0.0), b.lod_bias)
+                + textureSampleBias(tex, samp, uv - vec2<f32>(r.x, 0.0), b.lod_bias)
+                + textureSampleBias(tex, samp, uv + vec2<f32>(0.0, r.y), b.lod_bias)
+                + textureSampleBias(tex, samp, uv - vec2<f32>(0.0, r.y), b.lod_bias)) / 5.0;
+        }
         if ((flags & 256u) != 0u) {
             let z = u32(round(textureLoad(zsnap, vec2<i32>(v.pos.xy), 0) * b.zscale));
             ts = textureLoad(tex, vec2<i32>(i32((z >> 8u) & 255u), 0), 0);

@@ -30,6 +30,10 @@ pub struct Dbg {
     /// `SSX3_GFX_KEYED=0`: no keyed pipelines (`draw::FragKey`): every draw
     /// takes the generic one.
     pub no_keyed: bool,
+    /// Lane knob (dco-menu-edges-1, output-only): `SSX3_MENU_EDGE_AA=<texels>`:
+    /// soften hard blended-sprite alpha edges (pause-menu chrome) with a
+    /// 5-tap tent of this texel radius. 0 = off (default, exact path).
+    pub edge_aa: f32,
 }
 
 pub fn get() -> &'static Dbg {
@@ -84,6 +88,7 @@ pub fn get() -> &'static Dbg {
             planlog: var("SSX3_GFX_PLANLOG").and_then(|v| u64::from_str_radix(&v, 16).ok()),
             vucheck: var("SSX3_GFX_VUCHECK").is_some(),
             no_keyed: var("SSX3_GFX_KEYED").is_some_and(|v| v == "0"),
+            edge_aa: var("SSX3_MENU_EDGE_AA").and_then(|v| v.parse().ok()).unwrap_or(0.0),
         }
     })
 }

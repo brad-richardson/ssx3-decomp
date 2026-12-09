@@ -2091,6 +2091,20 @@ impl Inner {
                         _ => 65536.0,
                     };
                 }
+                // Lane knob (dco-menu-edges-1, output-only): edge-AA width
+                // for hard blended-sprite alpha edges (pause-menu chrome).
+                // Textured + blended + no discarding alpha test only, never
+                // the composite copy of a target we drew (flag 4); 0 = off
+                // (exact path). Races must not change (gated).
+                let edge_aa = if p.u.flags & 1 != 0
+                    && p.key.blend.is_some()
+                    && p.u.side == 0
+                    && p.u.flags & 16 == 0
+                {
+                    dbg.edge_aa
+                } else {
+                    0.0
+                };
                 let u = &p.u;
                 let words: [u32; 24] = [
                     u.size[0].to_bits(),
@@ -2115,7 +2129,7 @@ impl Inner {
                     opts.lod_bias.to_bits(),
                     time.to_bits(),
                     0,
-                    0,
+                    edge_aa.to_bits(),
                     0,
                 ];
                 // SAFETY: u32 words as their (little-endian) bytes.
