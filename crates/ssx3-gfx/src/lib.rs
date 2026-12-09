@@ -160,6 +160,9 @@ pub struct Inner {
     /// The frame being drawn's game time (s): the published VSync count
     /// over the tick rate (`Built::game_time`; animated effects).
     game_time: f32,
+    /// Whether this frame lays out a responsive menu (`Built::menu`):
+    /// lane dco-menu-edges-1 scopes its edge AA to menu frames only.
+    menu_active: bool,
     /// Batches of VIF phase 1 (the 3D scene) in this frame.
     phase1_end: usize,
     /// Keep the depth after phase 1 (`depth()`, native mode).
@@ -557,6 +560,7 @@ impl Renderer {
                 live_colour: [90.0, 85.0, 70.0],
                 flare_sun: None,
                 game_time: 0.0,
+                menu_active: false,
                 phase1_end: usize::MAX,
                 want_depth: false,
                 depth_query,
@@ -1350,6 +1354,7 @@ impl Inner {
         self.painter_sun = built.sun;
         self.frame_gm = built.frame.gm;
         self.game_time = built.game_time;
+        self.menu_active = built.menu.is_some();
         Build::run(&mut b, built, mem);
         self.put_build(b);
         self.timing.1[0] += t_start.elapsed().as_secs_f64() * 1e3;
@@ -2100,6 +2105,7 @@ impl Inner {
                     && p.key.blend.is_some()
                     && p.u.side == 0
                     && p.u.flags & 16 == 0
+                    && self.menu_active
                 {
                     dbg.edge_aa
                 } else {
