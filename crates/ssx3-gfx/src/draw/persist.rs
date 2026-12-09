@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Key-file magic; [`renderer_hash`] covers format changes.
+/// Key-file magic: the hard compatibility boundary. A change that alters the
+/// record layout or the constructor domain keys map into must bump this (or
+/// explicitly reject/migrate the affected records); see `parse_soft`.
 const MAGIC: &[u8; 8] = b"SSX3PLK1";
 /// Header layout: magic, renderer hash, key count, checksum.
 const RENDERER: std::ops::Range<usize> = 8..16;
@@ -61,7 +63,8 @@ pub(super) fn hash(bytes: &[u8], mut h: u64) -> u64 {
     h
 }
 
-/// Descriptor, shader or layout changes invalidate saved keys.
+/// Freshness identity for saved keys. Any descriptor, shader or layout change
+/// moves it; a mismatch means cold, not corrupt (see `parse_soft`).
 pub(super) fn renderer_hash() -> u64 {
     static HASH: OnceLock<u64> = OnceLock::new();
     *HASH.get_or_init(|| {
@@ -280,13 +283,18 @@ fn serialize(keys: &[Prewarm], renderer: u64) -> Vec<u8> {
     out
 }
 
-fn parse(bytes: &[u8], renderer: u64) -> Option<Vec<Prewarm>> {
+/// The keys file with an explicit renderer identity: every record that still
+/// decodes, plus whether the file hash matches `renderer` (a mismatch is
+/// stale, i.e. cold). Records a renderer change orphans (reshuffled programs,
+/// retired paths) fail `decode` and are skipped instead of rejecting the
+/// file; what decodes is a valid key for the current constructors (see the
+/// compatibility rule at `MAGIC`). The worst case for a stale record is a
+/// wasted compile.
+fn parse_soft(bytes: &[u8], renderer: u64) -> Option<(Vec<Prewarm>, bool)> {
     if bytes.len() < HEADER || bytes.len() > HEADER + MAX_RECORDS * RECORD || &bytes[..8] != MAGIC {
         return None;
     }
-    if u64::from_le_bytes(bytes[RENDERER].try_into().ok()?) != renderer {
-        return None;
-    }
+    let current = u64::from_le_bytes(bytes[RENDERER].try_into().ok()?) == renderer;
     let count = u16::from_le_bytes(bytes[COUNT].try_into().ok()?) as usize;
     let body = &bytes[HEADER..];
     if count > MAX_RECORDS || body.len() != count * RECORD {
@@ -298,13 +306,13 @@ fn parse(bytes: &[u8], renderer: u64) -> Option<Vec<Prewarm>> {
     let mut seen = HashSet::default();
     let mut keys = Vec::with_capacity(count);
     for record in body.chunks_exact(RECORD) {
-        let key = decode(record)?;
-        if !seen.insert(key) {
-            return None;
+        if let Some(key) = decode(record) {
+            if seen.insert(key) {
+                keys.push(key);
+            }
         }
-        keys.push(key);
     }
-    Some(keys)
+    Some((keys, current))
 }
 
 /// The cache folder, if any; none keeps nothing.
@@ -456,6 +464,10 @@ pub(super) struct KeyStore {
     dirty: bool,
     last_write: Option<Instant>,
     writer: Arc<Writer>,
+    /// No usable keys file (missing, fresh start, or stale hash): the next
+    /// flush rewrites the decoded keys under the current hash, and the
+    /// prewarm compiles them synchronously during setup.
+    cold: bool,
 }
 
 impl KeyStore {
@@ -468,32 +480,38 @@ impl KeyStore {
         Some(Self::at(path, renderer_hash(), writer, fresh))
     }
 
-    fn at(path: PathBuf, renderer: u64, writer: Arc<Writer>, fresh: bool) -> Self {
+    pub(super) fn at(path: PathBuf, renderer: u64, writer: Arc<Writer>, fresh: bool) -> Self {
         let bytes = read_capped(&path, HEADER + MAX_RECORDS * RECORD);
-        let keys = (!fresh)
-            .then(|| bytes.as_deref().and_then(|b| parse(b, renderer)))
-            .flatten();
-        if bytes.is_some() && keys.is_none() {
-            let (path, empty) = (path.clone(), serialize(&[], renderer));
-            writer.run(move || {
-                let _ = write(&path, &empty);
-            });
-        }
-        let keys = keys.unwrap_or_default();
+        let (keys, current) = (!fresh)
+            .then(|| bytes.as_deref().and_then(|b| parse_soft(b, renderer)))
+            .flatten()
+            .map_or((Vec::new(), false), |(k, c)| (k, c));
+        // Missing, corrupt or from another renderer: the next flush rewrites
+        // what decoded (possibly nothing) under the current hash.
+        let cold = fresh || bytes.is_none() || !current;
         let seen = keys.iter().copied().collect();
-        Self {
+        let mut store = Self {
             path,
             renderer,
             keys,
             seen,
-            dirty: false,
+            dirty: cold && bytes.is_some(),
             last_write: None,
             writer,
-        }
+            cold,
+        };
+        store.flush_due();
+        store
     }
 
     pub(super) fn keys(&self) -> Vec<Prewarm> {
         self.keys.clone()
+    }
+
+    /// Whether this start has no usable keys file (see the field). This says
+    /// nothing about the driver blob, which has its own validity check.
+    pub(super) fn cold(&self) -> bool {
+        self.cold
     }
 
     pub(super) fn record(&mut self, key: Prewarm) {
@@ -785,18 +803,120 @@ mod tests {
         store.record(Prewarm::Shadow(Program::Mat6Skin));
         drop(store);
         assert_eq!(open(9).keys(), vec![sample()]);
-        assert!(open(10).keys().is_empty()); // Stale: rewritten empty.
-        assert_eq!(parse(&std::fs::read(&path).unwrap(), 10), Some(vec![]));
+        // Stale hash: records that still decode are kept (the file is
+        // rewritten under the new hash), not dropped.
+        assert_eq!(open(10).keys(), vec![sample()]);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(u64::from_le_bytes(bytes[RENDERER].try_into().unwrap()), 10);
+        assert_eq!(parse_soft(&bytes, 10).map(|(k, _)| k), Some(vec![sample()]));
         std::fs::write(&path, b"bad file").unwrap();
         assert!(open(10).keys().is_empty());
-        assert_eq!(parse(&std::fs::read(&path).unwrap(), 10), Some(vec![]));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(u64::from_le_bytes(bytes[RENDERER].try_into().unwrap()), 10);
+        assert_eq!(parse_soft(&bytes, 10).map(|(k, _)| k), Some(vec![]));
         let oversized = vec![0; HEADER + MAX_RECORDS * RECORD + 1];
-        assert!(parse(&oversized, 10).is_none());
+        assert!(parse_soft(&oversized, 10).is_none());
         std::fs::write(&path, &oversized).unwrap();
         assert_eq!(read_capped(&path, oversized.len() - 1), Some(vec![]));
         assert!(open(10).keys().is_empty());
-        assert_eq!(parse(&std::fs::read(&path).unwrap(), 10), Some(vec![]));
+        let bytes2 = std::fs::read(&path).unwrap();
+        assert_eq!(u64::from_le_bytes(bytes2[RENDERER].try_into().unwrap()), 10);
+        assert_eq!(parse_soft(&bytes2, 10).map(|(k, _)| k), Some(vec![]));
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// The parser rejects checksum, count, truncation and magic failures,
+    /// and skips only the records that no longer decode.
+    #[test]
+    fn parser_rejects_and_skips() {
+        let file = serialize(&[sample()], 7);
+        assert_eq!(parse_soft(&file, 7), Some((vec![sample()], true)));
+        assert_eq!(parse_soft(&file, 8), Some((vec![sample()], false)));
+        // Bad checksum.
+        let mut bad = file.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(parse_soft(&bad, 7).is_none());
+        // Count/body mismatch.
+        let mut bad = file.clone();
+        bad[COUNT.start] += 1;
+        assert!(parse_soft(&bad, 7).is_none());
+        // Truncated body.
+        assert!(parse_soft(&file[..file.len() - 1], 7).is_none());
+        // Incompatible magic.
+        let mut bad = file.clone();
+        bad[0] = b'X';
+        assert!(parse_soft(&bad, 7).is_none());
+        // Invalid program: mutate only PROGRAM, recompute the checksum.
+        let mut prog = file.clone();
+        prog[HEADER + PROGRAM] = 0xFF;
+        let sum = hash(&prog[HEADER..], FNV_BASIS).to_le_bytes();
+        prog[SUM.start..SUM.end].copy_from_slice(&sum);
+        assert_eq!(parse_soft(&prog, 7), Some((vec![], true)));
+        // One valid record plus one with an invalid program: kept and skipped.
+        let mut both = serialize(&[sample()], 7);
+        let mut bad_rec = encode(sample()).unwrap();
+        bad_rec[PROGRAM] = 0xFF;
+        both.extend_from_slice(&bad_rec);
+        both[COUNT.start] = 2;
+        let sum = hash(&both[HEADER..], FNV_BASIS).to_le_bytes();
+        both[SUM.start..SUM.end].copy_from_slice(&sum);
+        assert_eq!(parse_soft(&both, 8), Some((vec![sample()], false)));
+    }
+
+    /// Missing, corrupt and stale files are cold; a matching file is warm.
+    /// A rewritten stale file reopens warm; a matching file is left
+    /// byte-identical.
+    #[test]
+    fn cold_warm_rewrite_truth_table() {
+        let dir = std::env::temp_dir().join(format!("ssx3-cold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        let open = |renderer, fresh| {
+            KeyStore::at(
+                path.clone(),
+                renderer,
+                Arc::new(Writer::start().unwrap()),
+                fresh,
+            )
+        };
+        // Missing file: cold, nothing to prewarm.
+        let store = open(9, false);
+        assert!(store.cold() && store.keys().is_empty());
+        drop(store);
+        // Matching file: warm.
+        let mut store = open(9, true);
+        store.record(sample());
+        drop(store);
+        let store = open(9, false);
+        assert!(!store.cold() && store.keys() == vec![sample()]);
+        drop(store);
+        // Stale file: cold, keys kept; the rewrite reopens warm.
+        let store = open(10, false);
+        assert!(store.cold() && store.keys() == vec![sample()]);
+        drop(store);
+        let store = open(10, false);
+        assert!(!store.cold() && store.keys() == vec![sample()]);
+        drop(store);
+        // Corrupt file: cold, nothing kept.
+        std::fs::write(&path, b"bad file").unwrap();
+        let store = open(10, false);
+        assert!(store.cold() && store.keys().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Opening a matching file writes nothing back.
+    #[test]
+    fn matching_file_is_not_rewritten() {
+        let path = std::env::temp_dir().join(format!("ssx3-cold-nw-{}.bin", std::process::id()));
+        std::fs::write(&path, serialize(&[sample()], 9)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let store = KeyStore::at(path.clone(), 9, Arc::new(Writer::start().unwrap()), false);
+        assert!(!store.cold() && store.keys() == vec![sample()]);
+        drop(store);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Keyed keys have a budget of their own: recorded first and past it,

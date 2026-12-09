@@ -868,13 +868,16 @@ impl Pipelines {
         }
     }
 
-    /// Compile descriptors recorded on earlier runs while boot proceeds.
-    /// Draws still create a pipeline on demand if the worker has not finished it.
-    /// Keyed ones too, after the generic ones (a draw takes the generic
-    /// pipeline until its keyed one is made), unless `SSX3_GFX_KEYED=0`.
+    /// Compile descriptors recorded on earlier runs: synchronously during
+    /// setup when the keys file is missing or stale (generic keys and each
+    /// keyed variant's generic fallback; the variants use the worker), or on
+    /// a background worker while boot proceeds otherwise. Draws still create
+    /// a pipeline on demand if the worker has not finished it. Keyed ones
+    /// too, after the generic ones (a draw takes the generic pipeline until
+    /// its keyed one is made), unless `SSX3_GFX_KEYED=0`.
     pub fn prewarm_recorded(&mut self, dev: &wgpu::Device) {
         // Setup ends here with nothing to prewarm, else when the worker does.
-        let mark = self.start.take();
+        let mut mark = self.start.take();
         let no_keyed = crate::debug::get().no_keyed;
         let mut keys: Vec<Prewarm> = self
             .key_store
@@ -887,10 +890,40 @@ impl Pipelines {
         if keys.is_empty() {
             return;
         }
+        let maker = self.maker(dev);
+        let mut keys = keys;
+        if self.key_store.as_ref().is_some_and(|s| s.cold()) {
+            // Missing or stale keys file: compile the recorded generic set
+            // now, during setup, instead of racing the first ride frames on
+            // the render thread. Keyed variants keep their generic fallback
+            // and compile on the background thread (below), as on a miss.
+            // Warm starts keep the background thread for everything.
+            let (generic, keyed): (Vec<Prewarm>, Vec<Prewarm>) = std::mem::take(&mut keys)
+                .into_iter()
+                .partition(|k| k.frag_key().is_none());
+            // Each keyed variant's generic fallback is compiled here too.
+            let mut generic: Vec<Prewarm> = generic;
+            for key in keyed.iter().map(|k| k.generic()) {
+                if !generic.contains(&key) {
+                    generic.push(key);
+                }
+            }
+            for key in generic {
+                let pipe = maker.make(key);
+                self.insert(key, pipe);
+            }
+            drop(mark.take());
+            if let Some(store) = &mut self.driver_cache {
+                store.mark_dirty();
+            }
+            if keyed.is_empty() {
+                return;
+            }
+            keys = keyed;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         self.prewarm_rx = Some(rx);
         self.prewarming = keys.iter().copied().collect();
-        let maker = self.maker(dev);
         // If the thread cannot start, draws create their pipelines on demand.
         let spawned = std::thread::Builder::new()
             .name("pipeline-prewarm".into())
@@ -1205,6 +1238,17 @@ impl Prewarm {
         match self {
             Prewarm::Gpu(.., fk) | Prewarm::Cpu(_, fk) | Prewarm::Layers(_, fk) => fk,
             Prewarm::Shadow(_) => None,
+        }
+    }
+
+    /// The same pipeline without its fragment key: the fallback a keyed
+    /// draw uses until its variant is ready.
+    fn generic(self) -> Prewarm {
+        match self {
+            Prewarm::Gpu(k, p, lit, _) => Prewarm::Gpu(k, p, lit, None),
+            Prewarm::Cpu(k, _) => Prewarm::Cpu(k, None),
+            Prewarm::Layers(k, _) => Prewarm::Layers(k, None),
+            Prewarm::Shadow(p) => Prewarm::Shadow(p),
         }
     }
 }
@@ -1809,6 +1853,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A stale generic key is ready after prewarm returns, with no
+    /// background receiver left behind.
+    #[test]
+    fn stale_generic_key_is_ready_without_background_work() {
+        let (dev, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            ..Default::default()
+        });
+        let dir = std::env::temp_dir().join(format!("ssx3-sync-prewarm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.bin");
+        let writer = || std::sync::Arc::new(persist::Writer::start().unwrap());
+        let key = Prewarm::Gpu(
+            PipeKey {
+                blend: None,
+                depth: wgpu::CompareFunction::GreaterEqual,
+                depth_write: true,
+                write: 15,
+            },
+            ssx3_render::gpu::Program::Mat5Snow,
+            0,
+            None,
+        );
+        let mut store = persist::KeyStore::at(path.clone(), 9, writer(), true);
+        store.record(key);
+        drop(store);
+        let mut pipes = Pipelines::new(&dev);
+        pipes.key_store = Some(persist::KeyStore::at(path.clone(), 10, writer(), false));
+        assert!(pipes.key_store.as_ref().unwrap().cold());
+        pipes.prewarm_recorded(&dev);
+        let Prewarm::Gpu(k, p, lit, _) = key else {
+            unreachable!()
+        };
+        assert!(pipes.gpu_cache.contains_key(&(k, p, lit, None)));
+        assert!(pipes.prewarm_rx.is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A stale keyed variant goes through the background thread: its generic
+    /// fallback pipeline is ready after prewarm returns.
+    #[test]
+    fn keyed_stale_key_uses_the_background_thread() {
+        let (dev, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            ..Default::default()
+        });
+        let dir = std::env::temp_dir().join(format!("ssx3-keyed-prewarm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.bin");
+        let writer = || std::sync::Arc::new(persist::Writer::start().unwrap());
+        let key = Prewarm::Gpu(
+            PipeKey {
+                blend: Some((
+                    wgpu::BlendFactor::One,
+                    wgpu::BlendFactor::DstAlpha,
+                    wgpu::BlendOperation::Add,
+                )),
+                depth: wgpu::CompareFunction::GreaterEqual,
+                depth_write: true,
+                write: 15,
+            },
+            ssx3_render::gpu::Program::Mat5Snow,
+            0,
+            Some(FragKey {
+                flags: 1,
+                tfx: 1,
+                atst: 6,
+                side: 0,
+                src_mode: 0,
+                c_kind: 0,
+            }),
+        );
+        let mut store = persist::KeyStore::at(path.clone(), 9, writer(), true);
+        store.record(key);
+        drop(store);
+        let mut pipes = Pipelines::new(&dev);
+        pipes.key_store = Some(persist::KeyStore::at(path.clone(), 10, writer(), false));
+        assert!(pipes.key_store.as_ref().unwrap().cold());
+        pipes.prewarm_recorded(&dev);
+        let Prewarm::Gpu(k, p, lit, _) = key else {
+            unreachable!()
+        };
+        // Generic fallback ready now:
+        assert!(pipes.gpu_cache.contains_key(&(k, p, lit, None)));
+        // Keyed work went to the background thread:
+        assert!(pipes.prewarm_rx.is_some());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
