@@ -331,7 +331,36 @@ pub fn ai_get_sync_checksum(c: &mut Cpu, ai: u32) -> R<u32> {
         sum = sum.wrapping_add(v);
         i += 1;
     }
+    replay_check(c, ai, sum);
     Ok(sum)
+}
+
+/// A replay (`SSX3_REFEREE`, see `SifRpc::DirtySock`) keeps every sync checksum the game takes:
+/// the race tick (`+8`), the checksum, and each roster rider's finish time (`+0x470`).
+fn replay_check(c: &mut Cpu, ai: u32, checksum: u32) {
+    use ssx3_ee_rt::cpu::SifRpc;
+    const CHECK: u32 = 6;
+    const RIDER: u32 = 7;
+    let ask = |c: &mut Cpu, id: u32, args: [u32; 2]| {
+        let request = SifRpc::DirtySock {
+            id,
+            args,
+            data: 0,
+            size: 0,
+            out: 0,
+            out_size: 0,
+        };
+        (c.hooks.sif_rpc)(c, request)
+    };
+    let tick = rd32(c, ai + 8);
+    if !matches!(ask(c, CHECK, [tick, checksum]), Some([1, ..])) {
+        return;
+    }
+    for i in 0..count(c, ai + AI_ROSTER_COUNT).clamp(0, 8) as u32 {
+        let rider = rd32(c, ai + AI_ROSTER + 4 * i);
+        let finish = rd32(c, rider + 0x470);
+        ask(c, RIDER, [i, finish]);
+    }
 }
 
 /// `void AI_ApplyComputerRiderSettings(cAI *ai, AIController *ctrl)` (0x12b698): the boost

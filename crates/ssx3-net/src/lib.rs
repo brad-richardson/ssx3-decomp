@@ -20,8 +20,13 @@
 //! stands in for the game's own lobby port; the ports the lobby then names are dialled as
 //! given. Without the variable there is no service. The account it logs in with is generated
 //! per run ([`Net::account_name`]); nothing is read from or written to the memory card.
+//!
+//! A replay ([`Net::replay`], `SSX3_REFEREE=<record>`) is the same service with no sockets at
+//! all: the lobby's answers come from a script and the other player's packets from a recorded
+//! session ([`replay`]).
 
 pub mod link;
+pub mod replay;
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -40,6 +45,14 @@ pub const FUNCTION_TABLE: u32 = 1;
 pub const ACCOUNT_NAME: u32 = 2;
 pub const ACCOUNT_PASSWORD: u32 = 3;
 pub const PUMP: u32 = 4;
+/// Replay only (status 0 and nothing done otherwise). 5: the data is the pad sample the game
+/// has just packed; the answer is the recorded player's sample to use in its place (no bytes:
+/// keep the game's). 6: the game took a sync checksum: the arguments are the race tick and
+/// the checksum; the status is 1. 7: a rider at that checksum: the arguments are its index
+/// and its finish time (a float's bits).
+pub const REPLAY_SAMPLE: u32 = 5;
+pub const REPLAY_CHECK: u32 = 6;
+pub const REPLAY_RIDER: u32 = 7;
 
 /// The account's password. The lobby this is for takes any (it keeps no accounts); the game
 /// only needs one to be set.
@@ -159,6 +172,8 @@ struct Session {
     stream: Option<TcpStream>,
     /// Bytes read from the socket and not yet handed over.
     held: Vec<u8>,
+    /// A replay's connection: the port it was made to (0: not connected).
+    scripted: u16,
 }
 
 struct Ping {
@@ -179,6 +194,7 @@ pub struct Net {
     /// A random id for this run, added to the login messages (the lobby keys names on it).
     device: String,
     links: link::Links,
+    replay: Option<(replay::Lobby, replay::Race)>,
 }
 
 impl Net {
@@ -200,7 +216,43 @@ impl Net {
             pings: HashMap::new(),
             device: random_hex(),
             links: link::Links::new(*server.ip(), trace),
+            replay: None,
         })
+    }
+
+    /// The service replaying the session record `text` ([`replay`]): no sockets, no real
+    /// time. `Err` says why the record cannot be read.
+    pub fn replay(text: &str, trace: bool) -> Result<Net, String> {
+        let replay = replay::load(text)?;
+        Ok(Net {
+            server: SocketAddrV4::new(Ipv4Addr::LOCALHOST, STOCK_LOBBY_PORT),
+            trace,
+            started: false,
+            next_handle: 0,
+            sessions: HashMap::new(),
+            pings: HashMap::new(),
+            device: String::new(),
+            links: link::Links::offline(trace),
+            replay: Some(replay),
+        })
+    }
+
+    /// Is this a replay? A replay runs as fast as the host does.
+    pub fn replaying(&self) -> bool {
+        self.replay.is_some()
+    }
+
+    /// A replay that has played its record out.
+    pub fn replay_finished(&self) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(|(lobby, race)| race.finished(lobby.report.is_some()))
+    }
+
+    /// A replay's report (the referee's), as lines of text.
+    pub fn replay_report(&self) -> Option<String> {
+        let (lobby, race) = self.replay.as_ref()?;
+        Some(race.report(lobby.report.as_deref()))
     }
 
     pub fn server(&self) -> SocketAddrV4 {
@@ -216,12 +268,29 @@ impl Net {
     /// The periodic work (every VBlank): the race links' traffic. Returns the bytes to put
     /// in the game's memory.
     pub fn pump(&mut self) -> Vec<link::Write> {
+        // A replay's other player says nothing until the game has its packet link.
+        let linked = self.links.linked();
+        if let Some((_, race)) = self.replay.as_mut().filter(|_| !linked) {
+            race.unlinked();
+        }
+        if let Some((_, race)) = self.replay.as_mut().filter(|_| linked) {
+            // The other player is there until its last recorded packet has been handed over.
+            if race.other_present() {
+                self.links.keep_alive();
+            }
+            for packet in race.release() {
+                self.links.inject(packet);
+            }
+        }
         self.links.pump()
     }
 
     /// The account name of this run: generated from the device id, so two runs differ and
     /// nothing is kept on the memory card. The game's account names hold 16 characters.
     pub fn account_name(&self) -> String {
+        if let Some((lobby, _)) = &self.replay {
+            return lobby.name().to_string();
+        }
         format!("Rider{}", self.device[..6].to_ascii_uppercase())
     }
 
@@ -267,6 +336,27 @@ impl Net {
                 return Answer::default();
             }
             return Answer::out(out);
+        }
+        if (REPLAY_SAMPLE..=REPLAY_RIDER).contains(&id) {
+            let Some((_, race)) = &mut self.replay else {
+                return Answer::default();
+            };
+            if id == REPLAY_CHECK {
+                race.check(args[0], args[1]);
+                return Answer::status(1);
+            }
+            if id == REPLAY_RIDER {
+                race.rider(args[0] as usize, args[1]);
+                return Answer::default();
+            }
+            return match race.sample() {
+                Some(sample) if sample.len() <= room => Answer {
+                    status: sample.len() as u32,
+                    out: sample,
+                    ..Answer::default()
+                },
+                _ => Answer::default(),
+            };
         }
         let Some((service, function)) = id
             .checked_sub(FIRST_FUNCTION)
@@ -413,6 +503,14 @@ impl Net {
                     return Answer::default();
                 }
                 let mut out = vec![0u8; 2 * SOCKADDR];
+                let scripted = self.sessions.get(&handle).map_or(0, |s| s.scripted);
+                if scripted != 0 {
+                    for (at, port) in [(0, scripted), (SOCKADDR, 0x8000 | handle as u16)] {
+                        out[at + 1] = AF_INET;
+                        out[at + 2..at + 4].copy_from_slice(&port.to_be_bytes());
+                        out[at + 4..at + 8].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+                    }
+                }
                 if let Some(stream) = self.sessions.get(&handle).and_then(|s| s.stream.as_ref()) {
                     for (at, address) in [(0, stream.peer_addr()), (SOCKADDR, stream.local_addr())]
                     {
@@ -424,6 +522,16 @@ impl Net {
                     }
                 }
                 Answer::out(out)
+            }
+            b"send" if self.replay.is_some() => {
+                let Some(s) = self.sessions.get_mut(&handle).filter(|s| s.scripted != 0) else {
+                    return Answer::default();
+                };
+                let (lobby, _) = self.replay.as_mut().unwrap();
+                for reply in lobby.sent(handle, data) {
+                    s.held.extend_from_slice(&reply);
+                }
+                Answer::status(data.len() as u32)
             }
             b"send" => {
                 let wire = with_device(data, &self.device);
@@ -458,6 +566,18 @@ impl Net {
         }
         let asked_port = u16::from_be_bytes([data[2], data[3]]);
         let asked = Ipv4Addr::new(data[4], data[5], data[6], data[7]);
+        if let Some((lobby, _)) = &mut self.replay {
+            lobby.connected(handle, asked_port);
+            self.sessions.insert(
+                handle,
+                Session {
+                    stream: None,
+                    held: CONNECTED_MESSAGE.to_vec(),
+                    scripted: asked_port.max(1),
+                },
+            );
+            return false;
+        }
         if asked != *self.server.ip() {
             eprintln!("[net] connect to {asked}:{asked_port} refused: not the SSX3_ONLINE server");
             return true;
@@ -483,6 +603,7 @@ impl Net {
                     Session {
                         stream: Some(stream),
                         held: CONNECTED_MESSAGE.to_vec(),
+                        scripted: 0,
                     },
                 );
                 false
@@ -531,6 +652,11 @@ impl Net {
                 Answer::out(self.links.stat(args[0]))
             }
             b"send" => {
+                if let Some((_, race)) = &mut self.replay {
+                    if self.links.is_link(args[0]) && !data.is_empty() {
+                        race.sent(data);
+                    }
+                }
                 let (status, write) = self.links.send(args[0], data);
                 Answer {
                     status,
@@ -577,7 +703,10 @@ impl Net {
                 // Only the lobby is ever pinged for real: the game asks whether its own line
                 // is up when the other player goes quiet. The lobby answers while a
                 // connection to it is open; any other address never answers.
-                let reachable = self.sessions.values().any(|s| s.stream.is_some());
+                let reachable = self
+                    .sessions
+                    .values()
+                    .any(|s| s.stream.is_some() || s.scripted != 0);
                 if let Some(p) = self.pings.get_mut(&handle) {
                     p.polls += 1;
                     let answers = p.target == *self.server.ip() && reachable;

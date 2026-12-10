@@ -118,9 +118,9 @@ impl Route {
     }
 }
 
-/// One `gmut` connection: a UDP socket to the relay.
+/// One `gmut` connection: a UDP socket to the relay (none in a replay).
 struct Util {
-    socket: UdpSocket,
+    socket: Option<UdpSocket>,
     relay: SocketAddr,
     mode: u32,
     connected: bool,
@@ -152,9 +152,17 @@ pub struct Links {
     trace: bool,
     epoch: Instant,
     pub route: Option<Route>,
+    /// A replay: no sockets; the other side's packets come from [`Links::inject`] and the
+    /// link clock counts VBlanks ([`Links::pump`] calls), so a replay does not depend on how
+    /// fast the host runs it.
+    offline: bool,
+    pumps: u64,
     utils: HashMap<u32, Util>,
     links: HashMap<u32, Link>,
 }
+
+/// A VBlank on the link clock of a replay, in milliseconds.
+const VBLANK_MS: f64 = 16.68335;
 
 impl Links {
     pub fn new(server: Ipv4Addr, trace: bool) -> Links {
@@ -164,20 +172,75 @@ impl Links {
             trace,
             epoch: Instant::now(),
             route: None,
+            offline: false,
+            pumps: 0,
             utils: HashMap::new(),
             links: HashMap::new(),
         }
     }
 
+    /// The links of a replay: connected at once, to nothing.
+    pub fn offline(trace: bool) -> Links {
+        Links {
+            offline: true,
+            ..Links::new(Ipv4Addr::LOCALHOST, trace)
+        }
+    }
+
     /// The link clock: milliseconds since the service started (never 0).
     fn now(&self) -> u32 {
+        if self.offline {
+            return (self.pumps as f64 * VBLANK_MS) as u32 + 1;
+        }
         self.epoch.elapsed().as_millis() as u32 + 1
+    }
+
+    /// A replay: the other side is still there (the relay forwards its keep-alives once a
+    /// second; here every VBlank counts as one).
+    pub fn keep_alive(&mut self) {
+        let now_ms = self.now();
+        for u in self.utils.values_mut() {
+            u.last_receive = now_ms;
+        }
+    }
+
+    /// A replay: `packet` has arrived from the other side.
+    pub fn inject(&mut self, packet: Vec<u8>) {
+        let now_ms = self.now();
+        for (handle, u) in &mut self.utils {
+            u.last_receive = now_ms;
+            let mut taken = false;
+            for l in self.links.values_mut().filter(|l| l.util == *handle) {
+                queue(&mut l.waiting, packet.clone());
+                taken = true;
+            }
+            if !taken {
+                queue(&mut u.early, packet.clone());
+            }
+        }
     }
 
     /// `gmut/conn`: open the socket of `util` towards the pairing's relay. The address the
     /// game names is not used: the relay on the lobby host is the only peer.
     pub fn connect(&mut self, util: u32, mode: u32) {
         self.utils.remove(&util);
+        if self.offline {
+            self.utils.insert(
+                util,
+                Util {
+                    socket: None,
+                    relay: SocketAddr::V4(SocketAddrV4::new(self.server, 0)),
+                    mode,
+                    connected: true,
+                    since: Instant::now(),
+                    registered: None,
+                    said: None,
+                    last_receive: self.now(),
+                    early: Vec::new(),
+                },
+            );
+            return;
+        }
         let Some(route) = &self.route else {
             eprintln!("[net] race link: the lobby named no relay; not connecting");
             return;
@@ -200,7 +263,7 @@ impl Links {
                 self.utils.insert(
                     util,
                     Util {
-                        socket,
+                        socket: Some(socket),
                         relay,
                         mode,
                         connected: false,
@@ -262,6 +325,11 @@ impl Links {
         self.links.contains_key(&link)
     }
 
+    /// Has the game made a packet link?
+    pub fn linked(&self) -> bool {
+        !self.links.is_empty()
+    }
+
     /// `gmlk/stat`: the status block of `link`.
     pub fn stat(&self, link: u32) -> Vec<u8> {
         let mut out = vec![0u8; STAT_BYTES];
@@ -285,7 +353,9 @@ impl Links {
         if let Some(u) = self.utils.get(&l.util).filter(|_| !packet.is_empty()) {
             let mut d = PACKET.to_vec();
             d.extend_from_slice(packet);
-            let _ = u.socket.send_to(&d, u.relay);
+            if let Some(socket) = &u.socket {
+                let _ = socket.send_to(&d, u.relay);
+            }
         }
         l.sent = l.sent.wrapping_add(packet.len() as u32);
         let mut header = l.sent.to_le_bytes().to_vec();
@@ -313,6 +383,7 @@ impl Links {
     /// The periodic work: enrol, say hello, keep alive, take what has arrived and fill the
     /// armed records. Returns the memory writes.
     pub fn pump(&mut self) -> Vec<Write> {
+        self.pumps += 1;
         let now_ms = self.now();
         let now = Instant::now();
         let due = |last: Option<Instant>, every: Duration| {
@@ -320,22 +391,23 @@ impl Links {
         };
         for (handle, u) in &mut self.utils {
             let Some(route) = &self.route else { continue };
+            let Some(socket) = &u.socket else { continue };
             if !u.connected {
                 if now.duration_since(u.since) < REGISTER_FOR && due(u.registered, RETRY) {
                     u.registered = Some(now);
-                    let _ = u.socket.send_to(&route.register(), u.relay);
+                    let _ = socket.send_to(&route.register(), u.relay);
                 }
                 if u.mode & MODE_CONNECT != 0 && due(u.said, RETRY) {
                     u.said = Some(now);
-                    let _ = u.socket.send_to(HELLO, u.relay);
+                    let _ = socket.send_to(HELLO, u.relay);
                 }
             } else if due(u.said, KEEP_ALIVE_EVERY) {
                 u.said = Some(now);
-                let _ = u.socket.send_to(KEEP_ALIVE, u.relay);
+                let _ = socket.send_to(KEEP_ALIVE, u.relay);
             }
             let mut buf = [0u8; 2048];
             for _ in 0..READS_PER_PUMP {
-                let Ok((n, from)) = u.socket.recv_from(&mut buf) else {
+                let Ok((n, from)) = socket.recv_from(&mut buf) else {
                     break;
                 };
                 let d = &buf[..n];
@@ -344,13 +416,13 @@ impl Links {
                     continue;
                 }
                 if let Some(proof) = route.proof(d) {
-                    let _ = u.socket.send_to(&proof, u.relay);
+                    let _ = socket.send_to(&proof, u.relay);
                     continue;
                 }
                 let was = u.connected;
                 match &d[..4] {
                     b"O5HI" => {
-                        let _ = u.socket.send_to(HELLO_ANSWER, u.relay);
+                        let _ = socket.send_to(HELLO_ANSWER, u.relay);
                         u.connected = true;
                     }
                     b"O5OK" => u.connected = true,

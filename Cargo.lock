@@ -2698,6 +2698,9 @@ version = "0.1.0"
 [[package]]
 name = "ssx3-net"
 version = "0.1.0"
+dependencies = [
+ "ssx3-lobby-proto",
+]
 
 [[package]]
 name = "ssx3-plugin"

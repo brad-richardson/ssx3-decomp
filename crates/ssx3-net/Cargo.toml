@@ -6,3 +6,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# The lobby's wire format and session records (a replay reads the records the lobby writes).
+ssx3-lobby-proto = { path = "../ssx3-lobby-proto" }

@@ -141,6 +141,11 @@ pub fn run(plugins: Vec<Box<dyn ssx3_engine::ssx3_plugin::Plugin>>) {
     let mut bench_ms: Vec<f64> = Vec::new();
     for f in 1..=frames {
         let frame_start = std::time::Instant::now();
+        // SSX3_REFEREE: the record has been played out and the report printed.
+        if ssx3_ps2::net_native::replay_done() {
+            eprintln!("[referee] the replay ended at frame {f}");
+            break;
+        }
         if let (Some((from, _)), Some(g)) = (bench, &gfx) {
             if f == from {
                 g.flush();
@@ -423,6 +428,10 @@ pub fn run(plugins: Vec<Box<dyn ssx3_engine::ssx3_plugin::Plugin>>) {
     }
     if let Some(log) = state_log.take() {
         log.finish();
+    }
+    // SSX3_REFEREE: a replay that ran out of frames before its record still reports.
+    if let Some(report) = ssx3_ps2::net_native::replay_report() {
+        eprint!("{report}[referee] the frame limit ended the replay before the record did\n");
     }
     // Debug: SSX3_RAM_DUMP=path writes the 32 MiB of EE RAM at exit (compare
     // with a PCSX2 dump via tools/pine.py).

@@ -6376,6 +6376,23 @@ pub fn input_sync_dtor_2(c: &mut Cpu) {
     });
 }
 
+/// In a replay (`SSX3_REFEREE`) the recorded player's pad sample takes the place of the one
+/// `InputSync_SendSample` has just packed (at `sp`, its length in `s2`), whenever the sample
+/// is about to be sent: the game then plays and sends the recorded sample as its own.
+fn replay_sample(c: &mut Cpu) {
+    let comm = c.lw((c.g[GP][0] as u32).wrapping_sub(0x204)) as u32;
+    let sends = c.lw(comm.wrapping_add(0x40)) as u32 != 0
+        && c.lw(comm.wrapping_add(0x4)) as u32 == 0
+        && (c.lw(comm) as i32) > 0;
+    if !sends {
+        return;
+    }
+    let (at, len) = (c.g[SP][0] as u32, c.g[S2][0] as u32);
+    if let Some(n) = ssx3_game_sys::dirtyrpc::replay_sample(c, at, len, 0x20) {
+        c.g[S2][0] = n as u64;
+    }
+}
+
 /// `void InputSync_SendSample(InputSync *self, Sample *src)` (0x237a98, `cInputSync::sendClientInput`): pack the sample into a 0x20-byte stack buffer, unpack it back into `self` (the local copy), and send the packet through `cGameComm` when it is synced, error-free and connected.
 #[allow(
     unused_labels,
@@ -6403,6 +6420,7 @@ pub fn input_sync_send_sample_3(c: &mut Cpu) {
             }
             .call(c, 0x00237abc)?;
             c.g[S2][0] = c.g[V0][0];
+            replay_sample(c);
             c.g[A0][0] = c.g[S0][0];
             c.g[A1][0] = c.g[S1][0];
             c.g[RA][0] = sx(0x00237ad0);

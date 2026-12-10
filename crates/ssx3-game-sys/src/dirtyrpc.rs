@@ -281,6 +281,19 @@ pub fn account(c: &mut Cpu, which: u32, at: u32, room: u32) -> bool {
     matches!(service(c, which, [0; 2], (0, 0), (at, room)), Some([0, n, _]) if n > 0)
 }
 
+/// The host network service's replay request for a pad sample (see `SifRpc::DirtySock`).
+const REPLAY_SAMPLE: u32 = 5;
+
+/// A replay (`SSX3_REFEREE`): the recorded player's pad sample in place of the `len` packed
+/// bytes at `at` (room for `room`). Its length, or `None` when this is no replay or the
+/// record has no more samples (the bytes are then left as they are).
+pub fn replay_sample(c: &mut Cpu, at: u32, len: u32, room: u32) -> Option<u32> {
+    match service(c, REPLAY_SAMPLE, [0; 2], (at, len), (at, room)) {
+        Some([n, written, _]) if n > 0 && n == written => Some(n),
+        _ => None,
+    }
+}
+
 /// `DirtyRpc_Startup` with the host network service in the IOP's place: the state block as
 /// the old bring-up left it once the IOP had answered (regions, an empty ring starting at
 /// index 1, request ids from 1), the VBlank handler that keeps the clock, and the started
