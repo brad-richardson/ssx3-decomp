@@ -6,8 +6,15 @@
 //! relay (`SSX3RLY2` + role + token, answered by a challenge `SSX3CHL1` + role + 8 bytes, which
 //! is proven with `SSX3PRF1` + role + the 8 bytes + token); from then on the relay forwards
 //! the four datagram kinds between the two sockets: `O5HI` (hello, from the connecting side
-//! until answered), `O5OK` (its answer), `O5KA` (keep-alive, once a second) and `O5PK` + one of
-//! the game's packets.
+//! until answered), `O5OK` (its answer), `O5KA` + acknowledgement (keep-alive, once a second
+//! and whenever packets have arrived) and `O5PK` + sequence + acknowledgement + one of the
+//! game's packets.
+//!
+//! The game was given a link that loses nothing and keeps the order (its own layer above
+//! covers one lost packet, not a run of them: four in a row end the race with "The connection
+//! to your opponent has been lost"). UDP through a relay gives neither, so [`Reliable`] numbers
+//! every packet, sends it again until the other side acknowledges it, and hands packets to the
+//! game in order, once each.
 //!
 //! What the game sees is what `DRTYSCKF.IRX` gave it: `gmut/comp` turns non-zero once the
 //! other side has answered; `gmlk/send` takes one packet and reports the bytes accepted so
@@ -16,7 +23,7 @@
 //! `gmlk/stat` gives the link's clock, last-receive time and state. The memory writes are
 //! returned as [`Write`]s for the caller to apply.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -43,6 +50,15 @@ const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// the game (the oldest go first).
 const READS_PER_PUMP: usize = 64;
 const QUEUE_MAX: usize = 512;
+/// A packet not acknowledged after this long is sent again, at most `RESENDS_PER_PUMP` a pump.
+const RESEND_AFTER: Duration = Duration::from_millis(80);
+const RESENDS_PER_PUMP: usize = 16;
+/// Packets kept for sending again, and packets held because an earlier one is missing. A link
+/// that falls this far behind is one the game has already given up on.
+const UNACKED_MAX: usize = 1024;
+const HELD_MAX: usize = 512;
+/// `O5PK`: sequence and acknowledgement (little-endian words) before the packet.
+const PACKET_HEADER: usize = 8;
 
 /// `gmut/conn` modes: bit 0 listens, bit 1 connects (and sends the hellos).
 const MODE_CONNECT: u32 = 2;
@@ -118,6 +134,103 @@ impl Route {
     }
 }
 
+/// Delivery of every packet, once and in order, over datagrams that may be lost, repeated or
+/// reordered. Sequences start at 1; the acknowledgement is the last sequence received in order.
+struct Reliable {
+    next_out: u32,
+    /// Sent and not yet acknowledged, oldest first: sequence, datagram, when last sent.
+    unacked: VecDeque<(u32, Vec<u8>, Instant)>,
+    next_in: u32,
+    /// Arrived ahead of a missing packet.
+    held: BTreeMap<u32, Vec<u8>>,
+    /// Packets have arrived since the last acknowledgement went out.
+    owe_ack: bool,
+}
+
+impl Reliable {
+    fn new() -> Reliable {
+        Reliable {
+            next_out: 1,
+            unacked: VecDeque::new(),
+            next_in: 1,
+            held: BTreeMap::new(),
+            owe_ack: false,
+        }
+    }
+
+    /// The datagram for one of the game's packets; kept until acknowledged.
+    fn wrap(&mut self, packet: &[u8], now: Instant) -> Vec<u8> {
+        let mut d = PACKET.to_vec();
+        d.extend_from_slice(&self.next_out.to_le_bytes());
+        d.extend_from_slice(&(self.next_in - 1).to_le_bytes());
+        d.extend_from_slice(packet);
+        if self.unacked.len() >= UNACKED_MAX {
+            self.unacked.pop_front();
+        }
+        self.unacked.push_back((self.next_out, d.clone(), now));
+        self.next_out += 1;
+        self.owe_ack = false;
+        d
+    }
+
+    /// The other side has everything up to `ack`.
+    fn acknowledge(&mut self, ack: u32) {
+        while self.unacked.front().is_some_and(|(seq, ..)| *seq <= ack) {
+            self.unacked.pop_front();
+        }
+    }
+
+    /// What follows `O5PK` in a datagram: the packets the game can now have, in order.
+    fn receive(&mut self, body: &[u8]) -> Vec<Vec<u8>> {
+        if body.len() < PACKET_HEADER || !whole_packet(&body[PACKET_HEADER..]) {
+            return Vec::new();
+        }
+        let word = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().unwrap());
+        let (sequence, ack) = (word(0), word(4));
+        self.acknowledge(ack);
+        self.owe_ack = true;
+        if sequence >= self.next_in && self.held.len() < HELD_MAX {
+            self.held
+                .entry(sequence)
+                .or_insert_with(|| body[PACKET_HEADER..].to_vec());
+        }
+        let mut ready = Vec::new();
+        while let Some(packet) = self.held.remove(&self.next_in) {
+            ready.push(packet);
+            self.next_in += 1;
+        }
+        ready
+    }
+
+    /// The datagrams to send again, with the acknowledgement they carry brought up to date.
+    fn resend(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let ack = (self.next_in - 1).to_le_bytes();
+        let mut again = Vec::new();
+        for (_, d, at) in self.unacked.iter_mut() {
+            if again.len() >= RESENDS_PER_PUMP {
+                break;
+            }
+            if now.duration_since(*at) >= RESEND_AFTER {
+                d[8..12].copy_from_slice(&ack);
+                *at = now;
+                again.push(d.clone());
+            }
+        }
+        if !again.is_empty() {
+            self.owe_ack = false;
+        }
+        again
+    }
+
+    /// A keep-alive, which carries the acknowledgement.
+    fn keep_alive(&mut self) -> Vec<u8> {
+        self.owe_ack = false;
+        let mut d = KEEP_ALIVE.to_vec();
+        d.extend_from_slice(&(self.next_in - 1).to_le_bytes());
+        d
+    }
+}
+
 /// One `gmut` connection: a UDP socket to the relay.
 struct Util {
     socket: UdpSocket,
@@ -130,6 +243,7 @@ struct Util {
     last_receive: u32,
     /// Packets that arrived before the game made its link.
     early: Vec<Vec<u8>>,
+    reliable: Reliable,
 }
 
 /// One `gmlk` link over a `gmut` connection.
@@ -209,6 +323,7 @@ impl Links {
                         said: None,
                         last_receive: 0,
                         early: Vec::new(),
+                        reliable: Reliable::new(),
                     },
                 );
             }
@@ -282,9 +397,8 @@ impl Links {
         let Some(l) = self.links.get_mut(&link) else {
             return (0, None);
         };
-        if let Some(u) = self.utils.get(&l.util).filter(|_| !packet.is_empty()) {
-            let mut d = PACKET.to_vec();
-            d.extend_from_slice(packet);
+        if let Some(u) = self.utils.get_mut(&l.util).filter(|_| !packet.is_empty()) {
+            let d = u.reliable.wrap(packet, Instant::now());
             let _ = u.socket.send_to(&d, u.relay);
         }
         l.sent = l.sent.wrapping_add(packet.len() as u32);
@@ -331,7 +445,7 @@ impl Links {
                 }
             } else if due(u.said, KEEP_ALIVE_EVERY) {
                 u.said = Some(now);
-                let _ = u.socket.send_to(KEEP_ALIVE, u.relay);
+                let _ = u.socket.send_to(&u.reliable.keep_alive(), u.relay);
             }
             let mut buf = [0u8; 2048];
             for _ in 0..READS_PER_PUMP {
@@ -354,17 +468,23 @@ impl Links {
                         u.connected = true;
                     }
                     b"O5OK" => u.connected = true,
-                    b"O5KA" => {}
-                    b"O5PK" if whole_packet(&d[4..]) => {
-                        u.connected = true;
-                        let packet = d[4..].to_vec();
-                        let mut taken = false;
-                        for l in self.links.values_mut().filter(|l| l.util == *handle) {
-                            queue(&mut l.waiting, packet.clone());
-                            taken = true;
+                    b"O5KA" => {
+                        if let Some(ack) = d.get(4..8) {
+                            u.reliable
+                                .acknowledge(u32::from_le_bytes(ack.try_into().unwrap()));
                         }
-                        if !taken {
-                            queue(&mut u.early, packet);
+                    }
+                    b"O5PK" => {
+                        u.connected = true;
+                        for packet in u.reliable.receive(&d[4..]) {
+                            let mut taken = false;
+                            for l in self.links.values_mut().filter(|l| l.util == *handle) {
+                                queue(&mut l.waiting, packet.clone());
+                                taken = true;
+                            }
+                            if !taken {
+                                queue(&mut u.early, packet);
+                            }
                         }
                     }
                     _ => continue,
@@ -372,6 +492,14 @@ impl Links {
                 u.last_receive = now_ms;
                 if self.trace && !was && u.connected {
                     eprintln!("[net] race link {handle}: connected");
+                }
+            }
+            if u.connected {
+                for d in u.reliable.resend(now) {
+                    let _ = u.socket.send_to(&d, u.relay);
+                }
+                if u.reliable.owe_ack {
+                    let _ = u.socket.send_to(&u.reliable.keep_alive(), u.relay);
                 }
             }
         }
@@ -569,6 +697,122 @@ mod tests {
         assert!(!whole_packet(&[9, 0, 1]));
         sides[0].destroy(7);
         assert!(!sides[0].is_link(20));
+        drop(sides);
+        drop(relay);
+    }
+
+    /// The game's packet `n`: its own length, then `n`.
+    fn game_packet(n: u8) -> Vec<u8> {
+        vec![3, 0, n]
+    }
+
+    #[test]
+    fn lost_repeated_and_reordered_datagrams_reach_the_game_once_in_order() {
+        let t0 = Instant::now();
+        let (mut a, mut b) = (Reliable::new(), Reliable::new());
+        let sent: Vec<Vec<u8>> = (1..=6).map(|n| a.wrap(&game_packet(n), t0)).collect();
+        // 1 arrives; 2, 3 and 4 are lost; 6 arrives before 5, and twice.
+        assert_eq!(b.receive(&sent[0][4..]), vec![game_packet(1)]);
+        assert_eq!(b.receive(&sent[5][4..]), Vec::<Vec<u8>>::new());
+        assert_eq!(b.receive(&sent[5][4..]), Vec::<Vec<u8>>::new());
+        assert_eq!(b.receive(&sent[4][4..]), Vec::<Vec<u8>>::new());
+        assert!(b.owe_ack);
+        // B's keep-alive acknowledges 1 only; A sends 2..6 again once they are old enough.
+        let ka = b.keep_alive();
+        assert_eq!(&ka[..4], KEEP_ALIVE);
+        a.acknowledge(u32::from_le_bytes(ka[4..8].try_into().unwrap()));
+        assert_eq!(a.unacked.len(), 5);
+        assert!(a.resend(t0 + Duration::from_millis(10)).is_empty());
+        let again = a.resend(t0 + RESEND_AFTER);
+        assert_eq!(again.len(), 5);
+        assert!(a.resend(t0 + RESEND_AFTER).is_empty());
+        let mut got = Vec::new();
+        for d in &again {
+            got.extend(b.receive(&d[4..]));
+        }
+        assert_eq!(got, (2..=6).map(game_packet).collect::<Vec<_>>());
+        // An old datagram again changes nothing; B's own packet carries the acknowledgement.
+        assert_eq!(b.receive(&sent[2][4..]), Vec::<Vec<u8>>::new());
+        let reply = b.wrap(&game_packet(9), t0);
+        assert_eq!(a.receive(&reply[4..]), vec![game_packet(9)]);
+        assert!(a.unacked.is_empty());
+        // A datagram too short for its header, or with a wrong length word, is ignored.
+        assert_eq!(a.receive(&[1, 0, 0]), Vec::<Vec<u8>>::new());
+        assert_eq!(
+            a.receive(&[2, 0, 0, 0, 0, 0, 0, 0, 9, 0, 1]),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(a.next_in, 2);
+    }
+
+    #[test]
+    fn a_run_of_lost_packets_is_made_up_through_the_relay() {
+        // The relay loses the first four data datagrams it is given (the run that ended a race).
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let relay = std::thread::spawn(move || {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut enrolled: [Option<SocketAddr>; 2] = [None, None];
+            let mut lost = 0;
+            let mut buf = [0u8; 2048];
+            for _ in 0..600 {
+                let Ok((n, from)) = socket.recv_from(&mut buf) else {
+                    return;
+                };
+                let d = &buf[..n];
+                if let Some(rest) = d.strip_prefix(REGISTER) {
+                    let mut c = CHALLENGE.to_vec();
+                    c.push(rest[0]);
+                    c.extend_from_slice(b"12345678");
+                    socket.send_to(&c, from).unwrap();
+                } else if let Some(rest) = d.strip_prefix(PROOF) {
+                    enrolled[(rest[0] - b'0') as usize] = Some(from);
+                } else if let Some(role) = enrolled.iter().position(|e| *e == Some(from)) {
+                    if d.starts_with(PACKET) && lost < 4 {
+                        lost += 1;
+                    } else if let Some(to) = enrolled[1 - role] {
+                        socket.send_to(d, to).unwrap();
+                    }
+                }
+            }
+        });
+        let mut sides: Vec<Links> = (0..2)
+            .map(|role| {
+                let mut l = Links::new(Ipv4Addr::LOCALHOST, false);
+                l.route = Route::of(&ses(port, role));
+                l
+            })
+            .collect();
+        sides[0].connect(7, 0x101);
+        sides[1].connect(9, 0x102);
+        let pump = |sides: &mut Vec<Links>, done: &dyn Fn(&Vec<Links>) -> bool| {
+            for _ in 0..400 {
+                for s in sides.iter_mut() {
+                    s.pump();
+                }
+                if done(sides) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("not reached");
+        };
+        pump(&mut sides, &|s| {
+            s[0].complete(7) != 0 && s[1].complete(9) != 0
+        });
+        assert!(sides[0].create(20, COMM_REF | 7, 0x800, &0x0010_0000u32.to_le_bytes()));
+        assert!(sides[1].create(30, COMM_REF | 9, 0x800, &0x0020_0000u32.to_le_bytes()));
+        for n in 1..=6 {
+            sides[1].send(30, &game_packet(n));
+        }
+        pump(&mut sides, &|s| s[0].links[&20].waiting.len() == 6);
+        assert_eq!(
+            sides[0].links[&20].waiting,
+            (1..=6).map(game_packet).collect::<Vec<_>>()
+        );
+        pump(&mut sides, &|s| s[1].utils[&9].reliable.unacked.is_empty());
         drop(sides);
         drop(relay);
     }
