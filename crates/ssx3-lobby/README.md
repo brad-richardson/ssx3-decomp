@@ -1,14 +1,17 @@
 # ssx3-lobby
 
 A lobby server for SSX 3's online mode, to run yourself: login, the buddy
-subset the game needs, quick-match pairing, and a UDP relay that carries
-the race link between the two paired players. `ssx3-lobby-proto` is its
+subset the game needs, quick-match pairing, rooms (enter, look in, create,
+chat, private messages, challenges), and a UDP relay that carries the race
+link between the two paired players. `ssx3-lobby-proto` is its
 wire format. The game reaches it through `SSX3_ONLINE=<host>:<port>`
 (`docs/options.md`).
 
 It is a clean-room implementation: written from the authors' own wire
 captures of the game (the fixtures in `tests/data`: addresses remapped to
-192.0.2.0/24, passwords scrubbed), not from any other server's source.
+192.0.2.0/24, passwords scrubbed) and, for rooms, from the fields the
+game's own code sends and reads (`src/rooms.rs`), not from any other
+server's source.
 Names are throwaway; the stock password field is accepted and ignored.
 Everything is in memory.
 
