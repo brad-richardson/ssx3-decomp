@@ -12,7 +12,7 @@
 //! | `netw` | create, destroy, start, shut down, status, list configurations | the interface is up once started; one broadband configuration on `mc0:` |
 //! | `name` | look up, done, free, address | every name resolves to the configured server |
 //! | `sess` | create, destroy, status, connect, disconnect, send, receive | a TCP connection to the configured server; receive hands over one lobby message at a time |
-//! | `ping` | create, destroy, request, response | a request is echoed two polls later |
+//! | `ping` | create, destroy, request, response | a request to the lobby's address is answered two polls later while a lobby connection is open (header, then the payload); no other address answers |
 //! | `gmut`, `gmlk` | the race link and its set-up | UDP through the lobby's relay ([`link`]) |
 //! | `http`, `mngl` | (web fetch, NAT traversal) | handles only; nothing behind them |
 //!
@@ -124,6 +124,10 @@ const SOCKADDR: usize = 16;
 const AF_INET: u8 = 2;
 /// A ping is answered on the second response poll after its request.
 const PING_POLLS: u32 = 2;
+/// A ping response starts with four words: the answering address, the time, the request's
+/// sequence number and a spare. The game subtracts this size from the response's length before
+/// it copies the payload, so a response is never shorter than it.
+const PING_HEADER: usize = 16;
 
 /// One request's answer: the status word, the bytes for the caller's output buffer, and
 /// bytes to put elsewhere in the game's memory (the race link's status areas and records).
@@ -160,6 +164,8 @@ struct Session {
 struct Ping {
     payload: Vec<u8>,
     polls: u32,
+    target: Ipv4Addr,
+    sequence: u32,
 }
 
 /// The network service.
@@ -548,21 +554,40 @@ impl Net {
                 self.pings.remove(&handle);
             }
             b"requ" => {
+                // The request's sequence number is its answer; the game matches the response
+                // against it.
+                let sequence = self.handle();
                 self.pings.insert(
                     handle,
                     Ping {
                         payload: data.to_vec(),
                         polls: 0,
+                        target: Ipv4Addr::from(args[1]),
+                        sequence,
                     },
                 );
+                return Answer::status(sequence);
             }
             b"resp" => {
+                // Only the lobby is ever pinged for real: the game asks whether its own line
+                // is up when the other player goes quiet. The lobby answers while a
+                // connection to it is open; any other address never answers.
+                let reachable = self.sessions.values().any(|s| s.stream.is_some());
                 if let Some(p) = self.pings.get_mut(&handle) {
                     p.polls += 1;
-                    if p.polls >= PING_POLLS && !p.payload.is_empty() {
-                        let mut out = self.pings.remove(&handle).unwrap().payload;
-                        out.truncate(room);
-                        return Answer::out(out);
+                    let answers = p.target == *self.server.ip() && reachable;
+                    if p.polls >= PING_POLLS && room >= PING_HEADER {
+                        let p = self.pings.remove(&handle).unwrap();
+                        if answers {
+                            let mut out = Vec::with_capacity(PING_HEADER + p.payload.len());
+                            out.extend_from_slice(&u32::from(p.target).to_le_bytes());
+                            out.extend_from_slice(&1u32.to_le_bytes());
+                            out.extend_from_slice(&p.sequence.to_le_bytes());
+                            out.extend_from_slice(&0u32.to_le_bytes());
+                            out.extend_from_slice(&p.payload);
+                            out.truncate(room);
+                            return Answer::out(out);
+                        }
                     }
                 }
             }
@@ -824,12 +849,38 @@ mod tests {
     }
 
     #[test]
-    fn ping_echoes_on_the_second_poll() {
-        let mut n = Net::new("127.0.0.1:1", false).unwrap();
+    fn ping_answers_for_the_lobby_while_connected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(server) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut n = Net::new(&server.to_string(), false).unwrap();
+        let lobby = u32::from(*server.ip());
         let h = n.call(id(b"ping", b"crea"), [0, 0], &[], 0).status;
-        n.call(id(b"ping", b"requ"), [h, 0x7f00_0001], b"abcd", 0);
+        // Not connected to the lobby: no answer, and the request is dropped.
+        n.call(id(b"ping", b"requ"), [h, lobby], b"abcd", 0);
         assert!(n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out.is_empty());
-        assert_eq!(n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out, b"abcd");
+        assert!(n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out.is_empty());
+        // Connected: the header (address, time, the request's sequence number, spare), then
+        // the payload, on the second poll.
+        let s = n.call(id(b"sess", b"crea"), [0, 0], &[], 0).status;
+        let mut to = [0u8; 16];
+        to[1] = AF_INET;
+        to[2..4].copy_from_slice(&server.port().to_be_bytes());
+        to[4..8].copy_from_slice(&server.ip().octets());
+        assert_eq!(n.call(id(b"sess", b"conn"), [s, 0], &to, 0).status, 0);
+        let sequence = n.call(id(b"ping", b"requ"), [h, lobby], b"abcd", 0).status;
+        assert_ne!(sequence, 0);
+        assert!(n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out.is_empty());
+        let out = n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out;
+        assert_eq!(out.len(), PING_HEADER + 4);
+        assert_eq!(out[0..4], lobby.to_le_bytes());
+        assert_eq!(out[8..12], sequence.to_le_bytes());
+        assert_eq!(&out[16..], b"abcd");
+        assert!(n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out.is_empty());
+        // Another address never answers.
+        n.call(id(b"ping", b"requ"), [h, 0x0a00_0001], b"abcd", 0);
+        assert!(n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out.is_empty());
         assert!(n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out.is_empty());
     }
 }
