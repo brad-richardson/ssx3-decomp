@@ -92,18 +92,29 @@ struct CachedTex {
     used: u64,
     /// Largest texel alpha (GS units).
     amax: u8,
-    /// The rebuilt copy (`SSX3_MENU_EDGE_SHARP`, pause-menu chrome art):
-    /// texture, view and largest alpha. Race draws always use the original.
-    sharp: Option<(wgpu::Texture, wgpu::TextureView, u8)>,
+    /// The copy with sharp edges and its largest texel alpha, for the pause
+    /// menu's bars (`tex::sharp_match`). Only menu frames sample it.
+    sharp: Option<(wgpu::TextureView, u8)>,
 }
 
-/// Which rebuild scale the pause-menu chrome art gets on a frame drawing
-/// a responsive menu screen (`menu`), if any: the knob forces it on
-/// (`Some(scale)`) or off (`Some(0)`); unset follows the frame (on at 4x
-/// while a menu screen is drawn, which only happens with menu aspect
-/// Dynamic; off while racing). Output-only: guest untouched.
-fn sharp_scale(menu: bool) -> Option<u32> {
-    match debug::get().menu_edge_sharp {
+impl CachedTex {
+    /// The view to sample and its largest texel alpha: with `sharp`, the
+    /// copy with sharp edges if the texture has one.
+    fn pick(&self, sharp: bool) -> (wgpu::TextureView, u8) {
+        match &self.sharp {
+            Some((view, amax)) if sharp => (view.clone(), *amax),
+            _ => (self.view.clone(), self.amax),
+        }
+    }
+}
+
+/// The scale of the sharp copies (`CachedTex::sharp`) a frame samples, if
+/// it samples them: `menu` frames (drawing a responsive menu screen, so the
+/// menu aspect is Dynamic) do, the others don't. `knob`
+/// (`SSX3_MENU_EDGE_SHARP`) overrides it: 0 never, else always at that
+/// scale.
+fn sharp_scale(menu: bool, knob: Option<u32>) -> Option<u32> {
+    match knob {
         None => menu.then_some(4),
         Some(0) => None,
         Some(n) => Some(n.clamp(2, 8)),
@@ -173,6 +184,8 @@ pub struct Inner {
     world_casters: Option<std::sync::Arc<ssx3_render::world_casters::Casters>>,
     /// The world painter's sun (`world_casters::painter_sun`).
     painter_sun: Option<ssx3_render::world_casters::PainterSun>,
+    /// This frame samples the sharp copies of textures (`sharp_scale`).
+    sharp_edges: bool,
     /// The frame being drawn's game time (s): the published VSync count
     /// over the tick rate (`Built::game_time`; animated effects).
     game_time: f32,
@@ -568,6 +581,7 @@ impl Renderer {
                 key_light: [0.0, 0.6, 0.8],
                 world_casters: None,
                 painter_sun: None,
+                sharp_edges: false,
                 frame_gm: 0,
                 live_ambient: [110.0, 112.0, 120.0],
                 live_colour: [90.0, 85.0, 70.0],
@@ -1051,18 +1065,13 @@ impl Inner {
         info: u32,
         texa: u64,
         mem: &dyn Mem,
-        scale: Option<u32>,
+        sharp: bool,
     ) -> Option<(wgpu::TextureView, u8)> {
         let key = self.texkeys.key(mem, info, texa);
         let frame = self.stats.frames;
         if let Some(t) = self.texcache.get_mut(&key) {
             t.used = frame;
-            if scale.is_some() {
-                if let Some((_, view, amax)) = &t.sharp {
-                    return Some((view.clone(), *amax));
-                }
-            }
-            return Some((t.view.clone(), t.amax));
+            return Some(t.pick(sharp));
         }
         let Some(d) = tex::decode(mem, info, texa) else {
             if self.failed.insert(info) {
@@ -1094,31 +1103,55 @@ impl Inner {
                 );
             }
         }
-        // Lane-only pause-menu chrome rebuild: the upload keeps the
-        // original (race draws always sample it, byte-identical); the
-        // rebuilt copy is made beside it when this texture is one of the
-        // chrome targets and the frame wants it (a menu screen is drawn).
-        let sharp: Option<tex::Decoded> = match (scale, &replaced) {
-            (Some(scale), None) if tex::sharp_match(&d) => {
-                let r = tex::sharpen(&d, scale);
+        // The pause menu's bars get a sharp copy beside the original. Made
+        // with the original, whichever frame wants it first: the texture may
+        // be decoded on a race frame and stay cached into the menu.
+        let scale = sharp_scale(true, debug::get().menu_edge_sharp);
+        let sharp_copy = match (&replaced, scale) {
+            (None, Some(scale)) if tex::sharp_match(&d) => {
                 eprintln!(
-                    "[gfx] menu-edge-sharp: frame {} info {:#x} rebuilt {}x{} content {:#x} at {}x",
-                    frame,
-                    info,
+                    "[gfx] menu-edge-sharp: frame {frame} info {info:#x} rebuilt {}x{} content {:#x} at {scale}x",
                     d.width,
                     d.height,
                     tex::content_hash(d.width, d.height, &d.rgba),
-                    scale,
                 );
-                Some(r)
+                let (t, amax) = self.upload(&[tex::sharpen(&d, scale)]);
+                Some((t.create_view(&Default::default()), amax))
             }
             _ => None,
         };
-        let levels: &[tex::Decoded] = match (&replaced, &sharp) {
-            (Some(r), _) => r,
-            (None, Some(s)) => std::slice::from_ref(s),
-            (None, None) => std::slice::from_ref(&d),
+        let (t, amax) = self.upload(replaced.as_deref().unwrap_or(std::slice::from_ref(&d)));
+        let bytes: Vec<u8> = d.rgba.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.stats.textures += 1;
+        // Debug: SSX3_GFX_TEXDUMP=dir writes each decoded texture as raw RGBA.
+        if let Some(dir) = &debug::get().texdump {
+            let t0 = tex::tex0(mem, info);
+            let name = format!(
+                "{dir}/tex_{info:08x}_f{:x}_psm{:x}_tcc{}_{}x{}.rgba",
+                frame::word(mem, info + tex::ti::FORMAT),
+                (t0 >> 20) & 0x3f,
+                (t0 >> 34) & 1,
+                d.width,
+                d.height
+            );
+            let _ = std::fs::write(name, &bytes);
+        }
+        let view = t.create_view(&Default::default());
+        let cached = CachedTex {
+            tex: t,
+            view,
+            used: frame,
+            amax,
+            sharp: sharp_copy,
         };
+        let picked = cached.pick(sharp);
+        self.texcache.insert(key, cached);
+        Some(picked)
+    }
+
+    /// Upload a texture's mip levels: the texture, and the largest texel
+    /// alpha of the first one.
+    fn upload(&self, levels: &[tex::Decoded]) -> (wgpu::Texture, u8) {
         let t = self.dev.create_texture(&wgpu::TextureDescriptor {
             label: Some("ssx3-gfx tex"),
             size: wgpu::Extent3d {
@@ -1156,38 +1189,13 @@ impl Inner {
                 },
             );
         }
-        let bytes: Vec<u8> = d.rgba.iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.stats.textures += 1;
-        // Debug: SSX3_GFX_TEXDUMP=dir writes each decoded texture as raw RGBA.
-        if let Some(dir) = &debug::get().texdump {
-            let t0 = tex::tex0(mem, info);
-            let name = format!(
-                "{dir}/tex_{info:08x}_f{:x}_psm{:x}_tcc{}_{}x{}.rgba",
-                frame::word(mem, info + tex::ti::FORMAT),
-                (t0 >> 20) & 0x3f,
-                (t0 >> 34) & 1,
-                d.width,
-                d.height
-            );
-            let _ = std::fs::write(name, &bytes);
-        }
-        let view = t.create_view(&Default::default());
         let amax = levels[0]
             .rgba
             .iter()
             .map(|p| (p >> 24) as u8)
             .max()
             .unwrap_or(0);
-        self.texcache.insert(
-            key,
-            CachedTex {
-                tex: t,
-                view: view.clone(),
-                used: frame,
-                amax,
-            },
-        );
-        Some((view, amax))
+        (t, amax)
     }
 
     /// A bake texture blurred through sampler `sk` (`bake_blur`); its alpha
@@ -1199,7 +1207,7 @@ impl Inner {
         sk: draw::SampKey,
         mem: &dyn Mem,
     ) -> Option<(wgpu::TextureView, u8)> {
-        let (_, amax) = self.texture(info, texa, mem)?;
+        let (_, amax) = self.texture(info, texa, mem, false)?;
         let key = self.texkeys.key(mem, info, texa);
         let src = self.texcache.get(&key)?.tex.clone();
         let aniso = self.aniso;
@@ -1399,6 +1407,8 @@ impl Inner {
         let mut b = self.take_build();
         self.world_casters = built.casters.clone();
         self.painter_sun = built.sun;
+        self.sharp_edges =
+            sharp_scale(built.menu.is_some(), debug::get().menu_edge_sharp).is_some();
         self.frame_gm = built.frame.gm;
         self.game_time = built.game_time;
         Build::run(&mut b, built, mem);
@@ -1905,7 +1915,7 @@ impl Inner {
                             let t = if bake_tint {
                                 self.bake_texture(info, st.texa, sk, mem)
                             } else {
-                                self.texture(info, st.texa, mem)
+                                self.texture(info, st.texa, mem, self.sharp_edges)
                             };
                             match t {
                                 Some((v, a)) => (Some(v), a),
@@ -2424,7 +2434,7 @@ impl Inner {
                     0
                 };
                 let Some((view, _)) = (info != 0)
-                    .then(|| self.texture(info, 0x80 << 32, mem))
+                    .then(|| self.texture(info, 0x80 << 32, mem, false))
                     .flatten()
                 else {
                     continue;
@@ -4177,6 +4187,67 @@ mod tests {
             assert_eq!(d.map(|d| d.w), Some(2));
         }
         assert_eq!(gpu_wait::device_waits(), 0);
+    }
+
+    #[test]
+    fn sharp_edges_only_on_menu_frames() {
+        // Unset: menu frames only. 0: never. A scale: always.
+        assert_eq!(sharp_scale(false, None), None);
+        assert_eq!(sharp_scale(true, None), Some(4));
+        for menu in [false, true] {
+            assert_eq!(sharp_scale(menu, Some(0)), None);
+            assert_eq!(sharp_scale(menu, Some(2)), Some(2));
+            assert_eq!(sharp_scale(menu, Some(99)), Some(8));
+        }
+    }
+
+    #[test]
+    fn non_menu_frame_binds_the_original_texture() {
+        // A 2x2 PSMCT32 texture whose TexInfo is at 0x100, its pixels at
+        // 0x200.
+        struct Ram(Vec<u8>);
+        impl Mem for Ram {
+            fn qword(&self, a: u32) -> u128 {
+                let a = a as usize & 0xff0;
+                u128::from_le_bytes(self.0[a..a + 16].try_into().unwrap())
+            }
+        }
+        let mut ram = Ram(vec![0x40; 0x1000]);
+        let info = 0x100;
+        ram.0[info as usize..info as usize + 0x50].fill(0);
+        let put = |ram: &mut Ram, at: u32, v: &[u8]| {
+            let at = (info + at) as usize;
+            ram.0[at..at + v.len()].copy_from_slice(v);
+        };
+        put(&mut ram, tex::ti::PIXELS, &0x200u32.to_le_bytes());
+        let tex0 = 1u64 << 14 | 1 << 26 | 1 << 30 | 1 << 34;
+        put(&mut ram, tex::ti::TEX0, &tex0.to_le_bytes());
+
+        let (dev, queue) = wgpu::Device::noop(&Default::default());
+        let r = Renderer::new(dev, queue);
+        let mut g = r.0.lock().unwrap();
+        let texa = 0x80 << 32;
+        let (original, _) = g.texture(info, texa, &ram, false).expect("decoded");
+        // Give it a sharp copy, as a bar texture has (its art is the
+        // player's, so not in this test).
+        let (t, _) = g.upload(&[tex::Decoded {
+            width: 8,
+            height: 8,
+            rgba: vec![0x1140_4040; 64],
+        }]);
+        let copy = t.create_view(&Default::default());
+        let key = g.texkeys.key(&ram, info, texa);
+        g.texcache.get_mut(&key).expect("cached").sharp = Some((copy.clone(), 0x11));
+
+        // Menu frame, race frame, menu frame: only the menu ones get the
+        // copy, whatever came before.
+        for menu in [true, false, true, false] {
+            let sharp = sharp_scale(menu, None).is_some();
+            let (view, amax) = g.texture(info, texa, &ram, sharp).expect("cached");
+            let want = if menu { &copy } else { &original };
+            assert!(view == *want, "menu {menu}");
+            assert_eq!(amax, if menu { 0x11 } else { 0x40 }, "menu {menu}");
+        }
     }
 
     #[test]

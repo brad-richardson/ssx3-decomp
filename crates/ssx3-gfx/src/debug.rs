@@ -90,7 +90,9 @@ pub fn get() -> &'static Dbg {
             planlog: var("SSX3_GFX_PLANLOG").and_then(|v| u64::from_str_radix(&v, 16).ok()),
             vucheck: var("SSX3_GFX_VUCHECK").is_some(),
             no_keyed: var("SSX3_GFX_KEYED").is_some_and(|v| v == "0"),
-            menu_edge_sharp: var("SSX3_MENU_EDGE_SHARP").map(|v| v.parse().ok()).unwrap_or(None),
+            menu_edge_sharp: var("SSX3_MENU_EDGE_SHARP")
+                .map(|v| v.parse().ok())
+                .unwrap_or(None),
         }
     })
 }
