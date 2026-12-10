@@ -8121,12 +8121,44 @@ pub fn c_fe_state_login_init(c: &mut Cpu) {
         c.cycles += 7;
         c.g[A0][0] = c.g[S1][0];
         call_ptr(c, 0x001a_8768, 0x001b_ef28)?;
+        if ssx3_game_sys::dirtyrpc::online(c) {
+            login_with_host_account(c)?;
+        }
         frame.restore(c, S0, 0x20);
         frame.restore(c, S1, 0x10);
         frame.restore_ra(c, 0);
         frame.close(c);
         Ok(())
     })
+}
+
+/// With the host network service on, the login screen takes its own "use this account"
+/// button (`cFEStateLogin_OnWidgetAction`, button 0) as it opens: the account name and
+/// password go to the lobby manager, which connects. The account is the host's
+/// (`tagsunk::host_account`) unless the card had one.
+fn login_with_host_account(c: &mut Cpu) -> Flow {
+    let gp = r32(c, GP);
+    let library = c.lw(gp.wrapping_sub(0x848)) as u32;
+    let lobby = c.lw(gp.wrapping_sub(0xc8)) as u32;
+    let name = c.lw(library.wrapping_add(0xc4)) as u32;
+    let password = c.lw(library.wrapping_add(0xc8)) as u32;
+    crate::call::gcall(c, 0x0031_84e8, [lobby.wrapping_add(0x48), name])?;
+    crate::call::gcall(c, 0x0031_84e8, [lobby.wrapping_add(0x4c), password])?;
+    crate::call::gcall(c, 0x0025_b6d8, [lobby, 0])?;
+    Ok(())
+}
+
+/// With the host network service on, the persona screen takes the press on its first row as
+/// it opens (`cFEStateSelectPersona_OnWidgetAction`, a row below the persona count): the lobby
+/// manager selects persona 0 and the state notes the request. An account with no persona yet
+/// leaves the screen to the player.
+fn select_first_persona(c: &mut Cpu, state: u32) -> Flow {
+    let lobby = c.lw(r32(c, GP).wrapping_sub(0xc8)) as u32;
+    if (c.lw(lobby.wrapping_add(0x6c)) as i32) > 0 {
+        crate::call::gcall(c, 0x0025_cd28, [lobby, 0])?;
+        c.sw(state.wrapping_add(0x6d0), 1);
+    }
+    Ok(())
 }
 
 /// `cFEStateStats::Init(self)` (0x1c2e00): create the stats screen, start
@@ -27122,6 +27154,10 @@ pub fn select_persona_init(c: &mut Cpu) {
         c.cycles += 7;
         c.g[A0][0] = c.g[S1][0];
         call_ptr(c, 0x001a_8768, 0x001a_d1d0)?;
+        if ssx3_game_sys::dirtyrpc::online(c) {
+            let state = r32(c, S1);
+            select_first_persona(c, state)?;
+        }
         frame.restore(c, 16, 0x20);
         frame.restore(c, 17, 0x10);
         frame.restore_ra(c, 0);
