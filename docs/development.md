@@ -80,6 +80,11 @@ deterministically (fixed RTC). Common variables:
 | `SSX3_SKIP_MOVIES=0` | Play the boot movies (headless skips them by default) |
 | `SSX3_DEBUG_LENSFX_VIS=1` | The ported light-visibility query (`LensFX_v04`) instead of the native one (deterministic everywhere) |
 
+The window build takes `SSX3_INPUT` too (pad 1, counted in game frames), and
+`SSX3_SHOT_EVERY=N` saves a screenshot every N game frames into `SSX3_SHOTS`
+(the temporary folder without it): an unattended window run against a
+headless one, for example.
+
 The reference race: `tools/scenarios.py input p1_race_snow_jam`, or the
 classic `1600:0008:8,2000:4000:8,2500:4000:8,2700:4000:8,2900:4000:8,3100:4000:8,3300:4000:8,3500:4000:8,3700:4000:8,4250:4000:8,4600:4000:3000`
 to 6000 frames.

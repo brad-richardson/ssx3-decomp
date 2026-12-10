@@ -69,6 +69,13 @@ struct App {
     /// Game frames to run while the overlay is open: after a change that
     /// applies at once, so the image behind shows it.
     preview: u32,
+    /// Unattended runs: game frames run so far, pad 1 presses by frame
+    /// (`SSX3_INPUT="frame:buttons:frames,..."`, the headless runner's
+    /// format) and a screenshot every so many frames into a folder
+    /// (`SSX3_SHOT_EVERY`, `SSX3_SHOTS`).
+    steps: u64,
+    script: Vec<(u64, u16, u64)>,
+    shot_every: Option<(u64, std::path::PathBuf)>,
 }
 
 /// libpad button bit for a controller button.
@@ -101,6 +108,12 @@ impl App {
     /// (plugged in with `SSX3_PAD2=1`).
     fn update_pad(&mut self) {
         let mut state = [(self.keys, [0x80u8; 4]), (0u16, [0x80u8; 4])];
+        let frame = self.steps + 1;
+        for &(at, bits, len) in &self.script {
+            if frame >= at && frame < at + len {
+                state[0].0 |= bits;
+            }
+        }
         let mut open_menu = false;
         if let Some(g) = self.gilrs.as_mut() {
             while let Some(ev) = g.next_event() {
@@ -315,26 +328,7 @@ impl ApplicationHandler for App {
                         }
                     }
                     if code == KeyCode::F12 && pressed && !event.repeat {
-                        // The image on screen: the native renderer's while it is active.
-                        let (w, h) = match self.engine.read_image() {
-                            Some((w, h, px)) => {
-                                self.frame = px;
-                                (w, h)
-                            }
-                            #[cfg(feature = "emu-gs")]
-                            None => ssx3_ps2::m!(self.engine.cpu_mut())
-                                .hw
-                                .gs
-                                .core()
-                                .display(&mut self.frame),
-                            #[cfg(not(feature = "emu-gs"))]
-                            None => (0, 0),
-                        };
-                        let dir = std::env::temp_dir();
-                        match screenshot::save(&dir, &mut self.shots, w, h, &self.frame) {
-                            Ok(path) => eprintln!("screenshot: {}", path.display()),
-                            Err(e) => eprintln!("screenshot failed in {}: {e}", dir.display()),
-                        }
+                        self.screenshot(&std::env::temp_dir());
                     }
                     if let Some(bit) = pad_bit(code) {
                         if event.state == ElementState::Pressed {
@@ -391,10 +385,39 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    /// Save the image on screen (the native renderer's while it is active) as a PNG in `dir`.
+    fn screenshot(&mut self, dir: &std::path::Path) {
+        let (w, h) = match self.engine.read_image() {
+            Some((w, h, px)) => {
+                self.frame = px;
+                (w, h)
+            }
+            #[cfg(feature = "emu-gs")]
+            None => ssx3_ps2::m!(self.engine.cpu_mut())
+                .hw
+                .gs
+                .core()
+                .display(&mut self.frame),
+            #[cfg(not(feature = "emu-gs"))]
+            None => (0, 0),
+        };
+        match screenshot::save(dir, &mut self.shots, w, h, &self.frame) {
+            Ok(path) => eprintln!("screenshot: {}", path.display()),
+            Err(e) => eprintln!("screenshot failed in {}: {e}", dir.display()),
+        }
+    }
+
     /// Run one game frame; false when the game halted.
     fn step(&mut self, event_loop: &ActiveEventLoop) -> bool {
         self.update_pad();
         let alive = self.engine.step();
+        self.steps += 1;
+        if let Some((every, dir)) = self.shot_every.clone() {
+            if self.steps % every == 0 {
+                eprintln!("[script] frame {}", self.steps);
+                self.screenshot(&dir);
+            }
+        }
         if self.engine.frames() % 60 == 0 {
             eprintln!(
                 "[{:6.1}s] {}",
@@ -650,6 +673,27 @@ pub fn run(plugins: Vec<Box<dyn ssx3_engine::ssx3_plugin::Plugin>>) {
         occluded: false,
         suspended: false,
         preview: 0,
+        steps: 0,
+        script: ssx3_core::config::var("SSX3_INPUT")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|e| {
+                let mut p = e.split(':');
+                Some((
+                    p.next()?.parse().ok()?,
+                    u16::from_str_radix(p.next()?, 16).ok()?,
+                    p.next().and_then(|s| s.parse().ok()).unwrap_or(6),
+                ))
+            })
+            .collect(),
+        shot_every: ssx3_core::config::var("SSX3_SHOT_EVERY")
+            .and_then(|s| s.parse().ok())
+            .filter(|&n: &u64| n > 0)
+            .map(|n| {
+                let dir = ssx3_core::config::var("SSX3_SHOTS")
+                    .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+                (n, dir)
+            }),
         gilrs: gilrs::Gilrs::new()
             .map(|g| {
                 let pads: Vec<String> = g.gamepads().map(|(_, p)| p.name().to_string()).collect();
