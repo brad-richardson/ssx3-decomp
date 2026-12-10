@@ -17,7 +17,8 @@
 //!
 //! The server is `SSX3_ONLINE=<host>:<port>`: the only address this crate ever dials. The port
 //! stands in for the game's own lobby port; the ports the lobby then names are dialled as
-//! given. Without the variable there is no service ([`Net::from_config`] is `None`).
+//! given. Without the variable there is no service. The account it logs in with is generated
+//! per run ([`Net::account_name`]); nothing is read from or written to the memory card.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -256,6 +257,8 @@ impl Net {
             }
             // A handle for each object; nothing behind it yet.
             (_, b"crea") => (Answer::status(self.handle()), false),
+            // The race link's "is the peer connected" poll: never, without a link.
+            (b"gmut", b"comp") => (Answer::default(), true),
             _ => (Answer::default(), false),
         };
         if self.trace && !poll {
