@@ -146,6 +146,9 @@ struct Link {
 /// All race links of the service.
 pub struct Links {
     server: Ipv4Addr,
+    /// This host's address on the interface that reaches the lobby (taken from the lobby
+    /// connection). The race link's socket is bound to it and to nothing wider.
+    pub local: Ipv4Addr,
     trace: bool,
     epoch: Instant,
     pub route: Option<Route>,
@@ -157,6 +160,7 @@ impl Links {
     pub fn new(server: Ipv4Addr, trace: bool) -> Links {
         Links {
             server,
+            local: Ipv4Addr::LOCALHOST,
             trace,
             epoch: Instant::now(),
             route: None,
@@ -178,8 +182,10 @@ impl Links {
             eprintln!("[net] race link: the lobby named no relay; not connecting");
             return;
         };
+        // Bound to the one interface the lobby connection uses (the loopback one for a lobby
+        // on this host), never to every interface.
         let relay = SocketAddr::V4(SocketAddrV4::new(self.server, route.port));
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| {
+        let socket = UdpSocket::bind((self.local, 0)).and_then(|s| {
             s.set_nonblocking(true)?;
             Ok(s)
         });

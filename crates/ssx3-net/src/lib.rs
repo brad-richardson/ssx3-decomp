@@ -183,11 +183,13 @@ pub struct Net {
 
 impl Net {
     /// The service for `SSX3_ONLINE=<host>:<port>` (`spec`), or `None` when the host cannot be
-    /// resolved to an IPv4 address. `trace` logs every request that is not a poll.
+    /// resolved to an IPv4 address on this host or a private network (the prototype talks to
+    /// a lobby you run yourself, never to one on the internet). `trace` logs every request
+    /// that is not a poll.
     pub fn new(spec: &str, trace: bool) -> Option<Net> {
         let server = spec.to_socket_addrs().ok()?.find_map(|a| match a {
-            SocketAddr::V4(v4) => Some(v4),
-            SocketAddr::V6(_) => None,
+            SocketAddr::V4(v4) if v4.ip().is_loopback() || v4.ip().is_private() => Some(v4),
+            _ => None,
         })?;
         Some(Net {
             server,
@@ -473,6 +475,9 @@ impl Net {
         });
         match stream {
             Ok(stream) => {
+                if let Ok(SocketAddr::V4(local)) = stream.local_addr() {
+                    self.links.local = *local.ip();
+                }
                 self.sessions.insert(
                     handle,
                     Session {
@@ -735,6 +740,15 @@ mod tests {
         s[2..4].copy_from_slice(&a.port().to_be_bytes());
         s[4..8].copy_from_slice(&a.ip().octets());
         s
+    }
+
+    #[test]
+    fn only_local_or_private_servers() {
+        assert!(Net::new("127.0.0.1:11000", false).is_some());
+        assert!(Net::new("192.168.1.20:11000", false).is_some());
+        assert!(Net::new("10.0.0.5:11000", false).is_some());
+        assert!(Net::new("8.8.8.8:11000", false).is_none());
+        assert!(Net::new("100.64.0.1:11000", false).is_none());
     }
 
     #[test]

@@ -24,7 +24,9 @@ fn service() -> &'static Mutex<Option<Net>> {
             let net = Net::new(spec, trace);
             match &net {
                 Some(n) => eprintln!("[net] online service (native) for {}", n.server()),
-                None => eprintln!("[net] SSX3_ONLINE={spec}: not an IPv4 host:port; online is off"),
+                None => eprintln!(
+                    "[net] SSX3_ONLINE={spec}: not an IPv4 host:port on this host or a private network; online is off"
+                ),
             }
             net
         });
