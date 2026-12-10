@@ -2402,6 +2402,10 @@ name = "ssx3-mpeg"
 version = "0.1.0"
 
 [[package]]
+name = "ssx3-net"
+version = "0.1.0"
+
+[[package]]
 name = "ssx3-plugin"
 version = "0.1.0"
 dependencies = [
@@ -2428,6 +2432,7 @@ dependencies = [
  "ssx3-iop",
  "ssx3-mc",
  "ssx3-mpeg",
+ "ssx3-net",
  "ssx3-render",
  "ssx3-snd",
  "ssx3-vu",

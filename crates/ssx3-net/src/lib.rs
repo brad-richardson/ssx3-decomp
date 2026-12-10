@@ -1,0 +1,701 @@
+//! The online library's IOP side, natively: the requests the game's DirtySock makes of
+//! `DRTYSCKF.IRX` (and through it of the PS2 network stack), answered with host sockets.
+//!
+//! The game binds each request to a function by a pair of four-character codes (a service and
+//! one of its functions, e.g. `sess`/`conn`), found in the table the IOP side hands over at
+//! start-up ([`Net::table`]). A request carries two argument words, a block of data and room
+//! for an answer; the answer is a status word and the bytes written ([`Net::call`]). Every
+//! request is answered at once: connections are polled, never waited on.
+//!
+//! | service | functions | here |
+//! | ------- | --------- | ---- |
+//! | `netw` | create, destroy, start, shut down, status, list configurations | the interface is up once started; one broadband configuration on `mc0:` |
+//! | `name` | look up, done, free, address | every name resolves to the configured server |
+//! | `sess` | create, destroy, status, connect, disconnect, send, receive | a TCP connection to the configured server; receive hands over one lobby message at a time |
+//! | `ping` | create, destroy, request, response | a request is echoed two polls later |
+//! | `http`, `mngl`, `gmlk`, `gmut` | (web fetch, NAT traversal, the race link and its set-up) | handles only; nothing behind them yet |
+//!
+//! The server is `SSX3_ONLINE=<host>:<port>`: the only address this crate ever dials. The port
+//! stands in for the game's own lobby port; the ports the lobby then names are dialled as
+//! given. Without the variable there is no service ([`Net::from_config`] is `None`).
+
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+/// A four-character code as the game holds it (first character in the high byte).
+pub const fn fourcc(s: &[u8; 4]) -> u32 {
+    u32::from_be_bytes(*s)
+}
+
+/// The ids below this are not functions: 0 asks whether the service is on, 1 is the table.
+pub const FUNCTION_TABLE: u32 = 1;
+const FIRST_FUNCTION: u32 = 0x100;
+
+/// The functions `DRTYSCKF.IRX` registers, as (service, function); a function's id is
+/// `FIRST_FUNCTION` plus its index.
+const FUNCTIONS: &[(&[u8; 4], &[u8; 4])] = &[
+    (b"netw", b"crea"),
+    (b"netw", b"dest"),
+    (b"netw", b"star"),
+    (b"netw", b"shut"),
+    (b"netw", b"stat"),
+    (b"netw", b"list"),
+    (b"http", b"crea"),
+    (b"http", b"dest"),
+    (b"http", b"get "),
+    (b"http", b"info"),
+    (b"http", b"data"),
+    (b"sess", b"crea"),
+    (b"sess", b"dest"),
+    (b"sess", b"stat"),
+    (b"sess", b"conn"),
+    (b"sess", b"disc"),
+    (b"sess", b"send"),
+    (b"sess", b"recv"),
+    (b"ping", b"crea"),
+    (b"ping", b"dest"),
+    (b"ping", b"requ"),
+    (b"ping", b"resp"),
+    (b"name", b"look"),
+    (b"name", b"done"),
+    (b"name", b"free"),
+    (b"name", b"addr"),
+    (b"mngl", b"crea"),
+    (b"mngl", b"dest"),
+    (b"mngl", b"conn"),
+    (b"mngl", b"cmpl"),
+    (b"gmlk", b"crea"),
+    (b"gmlk", b"dest"),
+    (b"gmlk", b"stat"),
+    (b"gmlk", b"send"),
+    (b"gmlk", b"recv"),
+    (b"gmlk", b"ctrl"),
+    (b"gmut", b"crea"),
+    (b"gmut", b"dest"),
+    (b"gmut", b"rset"),
+    (b"gmut", b"conn"),
+    (b"gmut", b"comp"),
+    (b"gmut", b"stat"),
+    (b"gmut", b"tabl"),
+    (b"gmut", b"advt"),
+    (b"gmut", b"with"),
+    (b"gmut", b"loca"),
+    (b"gmut", b"quer"),
+];
+
+/// The game's own lobby port; a connection to it goes to the configured port instead.
+const STOCK_LOBBY_PORT: u16 = 11000;
+/// How long a connect may take (the game's caller is not suspended meanwhile).
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// A lobby message: `type[4] sub[4] size-be[4] body`, the size counting the header.
+const MESSAGE_HEADER: usize = 12;
+const MESSAGE_MAX: usize = 0x1_0000;
+/// The most bytes held for one connection before reading stops (the socket holds the rest).
+const HELD_MAX: usize = 0x4_0000;
+/// What the IOP side leaves in a connection's input once the connect has completed: one
+/// header-only message of type and sub -1. The game answers it by sending its `skey`.
+const CONNECTED_MESSAGE: [u8; MESSAGE_HEADER] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0x0c,
+];
+/// A network configuration entry (`netw`/`list`): its index (from 1), two names and its path.
+const CONFIG_ENTRY: usize = 256;
+const CONFIG_NAME: usize = 4;
+const CONFIG_NAME2: usize = 66;
+const CONFIG_PATH: usize = 128;
+/// A locally administered address for `netw`/`stat` `macx`.
+const MAC: [u8; 6] = [0x02, 0x0c, 0x29, 0x4f, 0x4e, 0x4c];
+/// `sockaddr_in` as the IOP writes it: family (big-endian), port, address.
+const SOCKADDR: usize = 16;
+const AF_INET: u8 = 2;
+/// A ping is answered on the second response poll after its request.
+const PING_POLLS: u32 = 2;
+
+/// One request's answer: the status word and the bytes for the caller's output buffer.
+#[derive(Debug, Default, PartialEq)]
+pub struct Answer {
+    pub status: u32,
+    pub out: Vec<u8>,
+}
+
+impl Answer {
+    fn status(status: u32) -> Self {
+        Self {
+            status,
+            out: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    stream: Option<TcpStream>,
+    /// Bytes read from the socket and not yet handed over.
+    held: Vec<u8>,
+}
+
+struct Ping {
+    payload: Vec<u8>,
+    polls: u32,
+}
+
+/// The network service.
+pub struct Net {
+    server: SocketAddrV4,
+    trace: bool,
+    started: bool,
+    next_handle: u32,
+    sessions: HashMap<u32, Session>,
+    pings: HashMap<u32, Ping>,
+    /// A random id for this run, added to the login messages (the lobby keys names on it).
+    device: String,
+}
+
+impl Net {
+    /// The service for `SSX3_ONLINE=<host>:<port>` (`spec`), or `None` when the host cannot be
+    /// resolved to an IPv4 address. `trace` logs every request that is not a poll.
+    pub fn new(spec: &str, trace: bool) -> Option<Net> {
+        let server = spec.to_socket_addrs().ok()?.find_map(|a| match a {
+            SocketAddr::V4(v4) => Some(v4),
+            SocketAddr::V6(_) => None,
+        })?;
+        Some(Net {
+            server,
+            trace,
+            started: false,
+            next_handle: 0,
+            sessions: HashMap::new(),
+            pings: HashMap::new(),
+            device: random_hex(),
+        })
+    }
+
+    pub fn server(&self) -> SocketAddrV4 {
+        self.server
+    }
+
+    /// The function table as the game reads it: 16-byte entries of index, service, function
+    /// and the function's id, little-endian.
+    pub fn table() -> Vec<u8> {
+        let mut t = Vec::with_capacity(FUNCTIONS.len() * 16);
+        for (i, (service, function)) in FUNCTIONS.iter().enumerate() {
+            for w in [
+                i as u32,
+                fourcc(service),
+                fourcc(function),
+                FIRST_FUNCTION + i as u32,
+            ] {
+                t.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        t
+    }
+
+    /// Answer request `id` (an id from the table) with its two argument words and data; at
+    /// most `room` bytes of output.
+    pub fn call(&mut self, id: u32, args: [u32; 2], data: &[u8], room: usize) -> Answer {
+        if id == FUNCTION_TABLE {
+            let table = Self::table();
+            if room < table.len() {
+                return Answer::default();
+            }
+            return Answer {
+                status: FUNCTIONS.len() as u32,
+                out: table,
+            };
+        }
+        let Some((service, function)) = id
+            .checked_sub(FIRST_FUNCTION)
+            .and_then(|i| FUNCTIONS.get(i as usize))
+        else {
+            eprintln!("[net] unknown function id {id:#x}");
+            return Answer::default();
+        };
+        let (answer, poll) = match (*service, *function) {
+            (b"netw", f) => (self.network(f, args, data, room), f == b"stat"),
+            (b"name", f) => (self.name(f, room), f == b"done"),
+            (b"sess", f) => {
+                let a = self.session(f, args, data, room);
+                let quiet = match f {
+                    b"recv" => a.out.is_empty(),
+                    b"stat" => true,
+                    _ => false,
+                };
+                (a, quiet)
+            }
+            (b"ping", f) => {
+                let a = self.ping(f, args, data, room);
+                let quiet = f == b"resp" && a.out.is_empty();
+                (a, quiet)
+            }
+            // A handle for each object; nothing behind it yet.
+            (_, b"crea") => (Answer::status(self.handle()), false),
+            _ => (Answer::default(), false),
+        };
+        if self.trace && !poll {
+            eprintln!(
+                "[net] {}/{} args {:#x} {:#x} data {} -> status {:#x} out {}{}",
+                String::from_utf8_lossy(*service),
+                String::from_utf8_lossy(*function),
+                args[0],
+                args[1],
+                describe(data),
+                answer.status,
+                answer.out.len(),
+                if answer.out.len() >= MESSAGE_HEADER && *function == b"recv" {
+                    format!(" {}", describe(&answer.out))
+                } else {
+                    String::new()
+                }
+            );
+        }
+        answer
+    }
+
+    fn handle(&mut self) -> u32 {
+        self.next_handle += 1;
+        self.next_handle
+    }
+
+    /// `netw`: the network interface. Status queries (`args[1]` names one) report an interface
+    /// that is up from `star` to `shut`.
+    fn network(&mut self, function: &[u8; 4], args: [u32; 2], data: &[u8], room: usize) -> Answer {
+        match function {
+            b"star" => self.started = true,
+            b"shut" => self.started = false,
+            b"stat" => {
+                let up = self.started as u32;
+                return match &args[1].to_be_bytes() {
+                    b"host" => Answer::status(2 * up),
+                    b"conn" | b"onln" => Answer::status(up),
+                    b"addr" => Answer::status(up * u32::from(Ipv4Addr::LOCALHOST)),
+                    b"macx" if room >= MAC.len() => Answer {
+                        status: 0,
+                        out: MAC.to_vec(),
+                    },
+                    _ => Answer::default(),
+                };
+            }
+            b"list" => {
+                // One configuration, on the card in slot 1.
+                if cstr(data) != b"mc0:" || room < CONFIG_ENTRY {
+                    return Answer::default();
+                }
+                let mut entry = vec![0u8; CONFIG_ENTRY];
+                entry[..4].copy_from_slice(&1u32.to_le_bytes());
+                for (at, text) in [
+                    (CONFIG_NAME, &b"Broadband"[..]),
+                    (CONFIG_NAME2, b"Broadband"),
+                    (CONFIG_PATH, b"mc0:Broadband#0"),
+                ] {
+                    entry[at..at + text.len()].copy_from_slice(text);
+                }
+                return Answer {
+                    status: 1,
+                    out: entry,
+                };
+            }
+            _ => {}
+        }
+        Answer::default()
+    }
+
+    /// `name`: host name lookups. Whatever the name, the answer is the configured server.
+    fn name(&mut self, function: &[u8; 4], room: usize) -> Answer {
+        match function {
+            b"done" => Answer::status(1),
+            b"addr" => {
+                let address = u32::from(*self.server.ip());
+                Answer {
+                    status: address,
+                    out: if room >= 4 {
+                        address.to_le_bytes().to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                }
+            }
+            _ => Answer::default(),
+        }
+    }
+
+    /// `sess`: lobby and buddy connections (TCP), by handle (`args[0]`).
+    fn session(&mut self, function: &[u8; 4], args: [u32; 2], data: &[u8], room: usize) -> Answer {
+        let handle = args[0];
+        match function {
+            b"crea" => {
+                let h = self.handle();
+                self.sessions.insert(h, Session::default());
+                Answer::status(h)
+            }
+            b"dest" => {
+                self.sessions.remove(&handle);
+                Answer::default()
+            }
+            b"disc" => {
+                if let Some(s) = self.sessions.get_mut(&handle) {
+                    *s = Session::default();
+                }
+                Answer::default()
+            }
+            b"conn" => Answer::status(self.connect(handle, data) as u32),
+            b"stat" => {
+                // The peer's and our own address.
+                if room < 2 * SOCKADDR {
+                    return Answer::default();
+                }
+                let mut out = vec![0u8; 2 * SOCKADDR];
+                if let Some(stream) = self.sessions.get(&handle).and_then(|s| s.stream.as_ref()) {
+                    for (at, address) in [(0, stream.peer_addr()), (SOCKADDR, stream.local_addr())]
+                    {
+                        if let Ok(SocketAddr::V4(a)) = address {
+                            out[at + 1] = AF_INET;
+                            out[at + 2..at + 4].copy_from_slice(&a.port().to_be_bytes());
+                            out[at + 4..at + 8].copy_from_slice(&a.ip().octets());
+                        }
+                    }
+                }
+                Answer { status: 0, out }
+            }
+            b"send" => {
+                let wire = with_device(data, &self.device);
+                let sent = self
+                    .sessions
+                    .get_mut(&handle)
+                    .and_then(|s| s.stream.as_mut())
+                    .is_some_and(|stream| send_all(stream, &wire));
+                Answer::status(if sent { data.len() as u32 } else { 0 })
+            }
+            b"recv" => Answer {
+                status: 0,
+                out: self
+                    .sessions
+                    .get_mut(&handle)
+                    .and_then(|s| s.receive(room))
+                    .unwrap_or_default(),
+            },
+            _ => Answer::default(),
+        }
+    }
+
+    /// Connect session `handle` to the `sockaddr_in` in `data`. Only the configured server is
+    /// ever dialled. Returns true on failure (the status the game expects).
+    fn connect(&mut self, handle: u32, data: &[u8]) -> bool {
+        if data.len() < 8 {
+            return true;
+        }
+        let asked_port = u16::from_be_bytes([data[2], data[3]]);
+        let asked = Ipv4Addr::new(data[4], data[5], data[6], data[7]);
+        if asked != *self.server.ip() {
+            eprintln!("[net] connect to {asked}:{asked_port} refused: not the SSX3_ONLINE server");
+            return true;
+        }
+        let port = if asked_port == STOCK_LOBBY_PORT {
+            self.server.port()
+        } else {
+            asked_port
+        };
+        let to = SocketAddr::V4(SocketAddrV4::new(asked, port));
+        let stream = TcpStream::connect_timeout(&to, CONNECT_TIMEOUT).and_then(|s| {
+            s.set_nonblocking(true)?;
+            s.set_nodelay(true)?;
+            Ok(s)
+        });
+        match stream {
+            Ok(stream) => {
+                self.sessions.insert(
+                    handle,
+                    Session {
+                        stream: Some(stream),
+                        held: CONNECTED_MESSAGE.to_vec(),
+                    },
+                );
+                false
+            }
+            Err(e) => {
+                eprintln!("[net] connect to {to} failed: {e}");
+                true
+            }
+        }
+    }
+
+    /// `ping`: a request's payload comes back as its response a couple of polls later.
+    fn ping(&mut self, function: &[u8; 4], args: [u32; 2], data: &[u8], room: usize) -> Answer {
+        let handle = args[0];
+        match function {
+            b"crea" => return Answer::status(self.handle()),
+            b"dest" => {
+                self.pings.remove(&handle);
+            }
+            b"requ" => {
+                self.pings.insert(
+                    handle,
+                    Ping {
+                        payload: data.to_vec(),
+                        polls: 0,
+                    },
+                );
+            }
+            b"resp" => {
+                if let Some(p) = self.pings.get_mut(&handle) {
+                    p.polls += 1;
+                    if p.polls >= PING_POLLS && !p.payload.is_empty() {
+                        let mut out = self.pings.remove(&handle).unwrap().payload;
+                        out.truncate(room);
+                        return Answer { status: 0, out };
+                    }
+                }
+            }
+            _ => {}
+        }
+        Answer::default()
+    }
+}
+
+impl Session {
+    /// The next whole message, if one has arrived and fits in `room`. A size that cannot be a
+    /// message closes the connection.
+    fn receive(&mut self, room: usize) -> Option<Vec<u8>> {
+        if let Some(stream) = self.stream.as_mut() {
+            let mut buf = [0u8; 0x4000];
+            while self.held.len() < HELD_MAX {
+                match stream.read(&mut buf) {
+                    Ok(0) => {
+                        self.stream = None;
+                        break;
+                    }
+                    Ok(n) => self.held.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        self.stream = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if self.held.len() < MESSAGE_HEADER {
+            return None;
+        }
+        let size = u32::from_be_bytes(self.held[8..12].try_into().unwrap()) as usize;
+        if !(MESSAGE_HEADER..=MESSAGE_MAX).contains(&size) {
+            eprintln!("[net] bad message size {size}: connection closed");
+            *self = Session::default();
+            return None;
+        }
+        if self.held.len() < size || size > room {
+            return None;
+        }
+        Some(self.held.drain(..size).collect())
+    }
+}
+
+/// Write all of `bytes` to a non-blocking stream (lobby messages are small; a full socket
+/// buffer is waited out briefly).
+fn send_all(stream: &mut TcpStream, bytes: &[u8]) -> bool {
+    let mut sent = 0;
+    let mut waits = 0;
+    while sent < bytes.len() {
+        match stream.write(&bytes[sent..]) {
+            Ok(0) => return false,
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock && waits < 100 => {
+                waits += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// A login message (`auth` to the lobby, `AUTH` to the buddy server) with this run's device id
+/// added as a `DID` line; anything else unchanged.
+fn with_device(message: &[u8], device: &str) -> Vec<u8> {
+    let login = message.len() > MESSAGE_HEADER
+        && message.last() == Some(&0)
+        && (message.starts_with(b"auth") || message.starts_with(b"AUTH"));
+    if !login {
+        return message.to_vec();
+    }
+    let mut wire = message[..message.len() - 1].to_vec();
+    wire.extend_from_slice(format!("DID={device}\n\0").as_bytes());
+    let size = wire.len() as u32;
+    wire[8..12].copy_from_slice(&size.to_be_bytes());
+    wire
+}
+
+/// The bytes up to the first NUL.
+fn cstr(data: &[u8]) -> &[u8] {
+    data.split(|&b| b == 0).next().unwrap_or(&[])
+}
+
+/// A request's data for the trace: a lobby message's type, a short string, or its length.
+fn describe(data: &[u8]) -> String {
+    let text = cstr(data);
+    if data.len() >= MESSAGE_HEADER && data[..4].iter().all(|b| b.is_ascii_graphic()) {
+        let body: String = data[MESSAGE_HEADER..]
+            .iter()
+            .take(160)
+            .map(|&b| match b {
+                b'\n' => ' ',
+                0x20..=0x7e => b as char,
+                _ => '.',
+            })
+            .collect();
+        format!(
+            "{}[{}] {body}",
+            String::from_utf8_lossy(&data[..4]),
+            data.len()
+        )
+    } else if !text.is_empty() && text.len() < 64 && text.iter().all(|b| (0x20..0x7f).contains(b)) {
+        format!("{:?}", String::from_utf8_lossy(text))
+    } else {
+        format!("{} bytes", data.len())
+    }
+}
+
+/// 32 random hex digits (the standard library's per-process hash keys and the clock).
+fn random_hex() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut s = String::new();
+    for salt in 0..2u64 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(salt);
+        if let Ok(t) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            h.write_u128(t.as_nanos());
+        }
+        s.push_str(&format!("{:016x}", h.finish()));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn id(service: &[u8; 4], function: &[u8; 4]) -> u32 {
+        let i = FUNCTIONS
+            .iter()
+            .position(|f| f.0 == service && f.1 == function)
+            .unwrap();
+        FIRST_FUNCTION + i as u32
+    }
+
+    fn sockaddr(a: SocketAddrV4) -> Vec<u8> {
+        let mut s = vec![0u8; SOCKADDR];
+        s[0] = AF_INET;
+        s[2..4].copy_from_slice(&a.port().to_be_bytes());
+        s[4..8].copy_from_slice(&a.ip().octets());
+        s
+    }
+
+    #[test]
+    fn table_entries_name_their_ids() {
+        let t = Net::table();
+        assert_eq!(t.len(), FUNCTIONS.len() * 16);
+        let word = |i: usize| u32::from_le_bytes(t[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!(word(1), fourcc(b"netw"));
+        assert_eq!(word(2), fourcc(b"crea"));
+        assert_eq!(word(3), FIRST_FUNCTION);
+        let last = (FUNCTIONS.len() - 1) * 4;
+        assert_eq!(word(last), FUNCTIONS.len() as u32 - 1);
+        assert_eq!(word(last + 3), FIRST_FUNCTION + FUNCTIONS.len() as u32 - 1);
+    }
+
+    #[test]
+    fn network_is_up_between_start_and_shutdown() {
+        let mut n = Net::new("127.0.0.1:1", false).unwrap();
+        let stat =
+            |n: &mut Net, q: &[u8; 4]| n.call(id(b"netw", b"stat"), [0, fourcc(q)], &[], 0).status;
+        assert_eq!(stat(&mut n, b"conn"), 0);
+        n.call(id(b"netw", b"star"), [0, 0], b"mc0:Broadband#0\0", 0);
+        assert_eq!(stat(&mut n, b"conn"), 1);
+        assert_eq!(stat(&mut n, b"host"), 2);
+        assert_eq!(stat(&mut n, b"addr"), 0x7f00_0001);
+        n.call(id(b"netw", b"shut"), [0, 0], &[], 0);
+        assert_eq!(stat(&mut n, b"onln"), 0);
+        let list = n.call(id(b"netw", b"list"), [0, 0], b"mc0:\0", 4 * CONFIG_ENTRY);
+        assert_eq!(list.status, 1);
+        assert_eq!(&list.out[CONFIG_PATH..CONFIG_PATH + 15], b"mc0:Broadband#0");
+        assert_eq!(
+            n.call(id(b"netw", b"list"), [0, 0], b"mc1:\0", 4 * CONFIG_ENTRY)
+                .status,
+            0
+        );
+    }
+
+    #[test]
+    fn session_hands_over_one_message_at_a_time_and_only_dials_the_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(server) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut n = Net::new(&server.to_string(), false).unwrap();
+        let h = n.call(id(b"sess", b"crea"), [0, 0], &[], 0).status;
+        // Another host is refused; the stock lobby port goes to the configured one.
+        let elsewhere = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), server.port());
+        assert_eq!(
+            n.call(id(b"sess", b"conn"), [h, 0], &sockaddr(elsewhere), 0)
+                .status,
+            1
+        );
+        let stock = SocketAddrV4::new(*server.ip(), STOCK_LOBBY_PORT);
+        assert_eq!(
+            n.call(id(b"sess", b"conn"), [h, 0], &sockaddr(stock), 0)
+                .status,
+            0
+        );
+        let (mut peer, _) = listener.accept().unwrap();
+        let recv = |n: &mut Net| n.call(id(b"sess", b"recv"), [h, 0], &[], 0x1000).out;
+        assert_eq!(recv(&mut n), CONNECTED_MESSAGE);
+        assert!(recv(&mut n).is_empty());
+        // Two messages in one write, the second one split.
+        let one = b"addr\0\0\0\0\0\0\0\x10A=1\0";
+        let two = b"skey\0\0\0\0\0\0\0\x0fB=\0";
+        peer.write_all(one).unwrap();
+        peer.write_all(&two[..5]).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(recv(&mut n), one);
+        assert!(recv(&mut n).is_empty());
+        peer.write_all(&two[5..]).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(recv(&mut n), two);
+        // A send goes out as given; a login gets the device line.
+        assert_eq!(
+            n.call(id(b"sess", b"send"), [h, 0], one, 0).status,
+            one.len() as u32
+        );
+        let mut got = [0u8; 16];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, one);
+        let stat = n.call(id(b"sess", b"stat"), [h, 0], &[], 32).out;
+        assert_eq!(&stat[2..4], &server.port().to_be_bytes());
+    }
+
+    #[test]
+    fn login_messages_carry_the_device_id() {
+        let auth = b"auth\0\0\0\0\0\0\0\x14NAME=x\n\0";
+        let wire = with_device(auth, "00ff");
+        assert_eq!(&wire[12..], b"NAME=x\nDID=00ff\n\0");
+        assert_eq!(
+            u32::from_be_bytes(wire[8..12].try_into().unwrap()) as usize,
+            wire.len()
+        );
+        let other = b"pers\0\0\0\0\0\0\0\x14NAME=x\n\0";
+        assert_eq!(with_device(other, "00ff"), other);
+    }
+
+    #[test]
+    fn ping_echoes_on_the_second_poll() {
+        let mut n = Net::new("127.0.0.1:1", false).unwrap();
+        let h = n.call(id(b"ping", b"crea"), [0, 0], &[], 0).status;
+        n.call(id(b"ping", b"requ"), [h, 0x7f00_0001], b"abcd", 0);
+        assert!(n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out.is_empty());
+        assert_eq!(n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out, b"abcd");
+        assert!(n.call(id(b"ping", b"resp"), [h, 0], &[], 64).out.is_empty());
+    }
+}

@@ -1,0 +1,49 @@
+//! The online library's IOP side, natively: DirtySock requests (`SifRpc::DirtySock`) answered
+//! by `ssx3_net::Net` with host sockets, instead of `DRTYSCKF.IRX` on the IOP.
+//!
+//! On with `SSX3_ONLINE=<host>:<port>` (the lobby to use); without it there is no service and
+//! the game's transport stays as it was. `SSX3_TRACE_SIF` logs the requests.
+
+use std::sync::{Mutex, OnceLock};
+
+use ssx3_net::Net;
+
+use crate::cpu::Cpu;
+
+fn service() -> &'static Mutex<Option<Net>> {
+    static S: OnceLock<Mutex<Option<Net>>> = OnceLock::new();
+    S.get_or_init(|| {
+        let spec = ssx3_core::config::var("SSX3_ONLINE").filter(|s| !s.is_empty());
+        let net = spec.as_deref().and_then(|spec| {
+            let trace = ssx3_core::config::var("SSX3_TRACE_SIF").is_some();
+            let net = Net::new(spec, trace);
+            match &net {
+                Some(n) => eprintln!("[net] online service (native) for {}", n.server()),
+                None => eprintln!("[net] SSX3_ONLINE={spec}: not an IPv4 host:port; online is off"),
+            }
+            net
+        });
+        Mutex::new(net)
+    })
+}
+
+/// One DirtySock request (see `SifRpc::DirtySock`): `[status, bytes written to out, 0]`, or
+/// `None` when the service is off.
+pub fn rpc(
+    c: &mut Cpu,
+    id: u32,
+    args: [u32; 2],
+    (data, size): (u32, u32),
+    (out, out_size): (u32, u32),
+) -> Option<[u32; 3]> {
+    let mut guard = service().lock().unwrap();
+    let net = guard.as_mut()?;
+    if id == 0 {
+        return Some([0; 3]);
+    }
+    let bytes = c.bus.read_bytes(data, size as usize);
+    let answer = net.call(id, args, &bytes, out_size as usize);
+    let n = answer.out.len().min(out_size as usize);
+    c.bus.write_bytes(out, &answer.out[..n]);
+    Some([answer.status, n as u32, 0])
+}
