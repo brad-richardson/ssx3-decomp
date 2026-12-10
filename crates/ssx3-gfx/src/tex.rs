@@ -400,6 +400,297 @@ pub fn decode(m: &dyn Mem, info: u32, texa: u64) -> Option<Decoded> {
     })
 }
 
+/// FNV-1a over the decoded image: width, height (each u32 LE) then the
+/// RGBA pixels (each u32 LE). Identifies a texture's sampled contents
+/// however it was stored (any PSM/CLUT); never a VRAM address.
+pub fn content_hash(width: u32, height: u32, rgba: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |b: u8| {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for b in width.to_le_bytes().iter().chain(&height.to_le_bytes()) {
+        mix(*b);
+    }
+    for v in rgba {
+        for b in v.to_le_bytes() {
+            mix(b);
+        }
+    }
+    h
+}
+
+/// Textures whose alpha gets rebuilt (`menu_edge_sharp`): the pause-menu
+/// chrome bar art (256x128 PSMT4, binary 128->0 alpha steps) and the MCOMM
+/// panel art (256x256 8-bit, hard cut-in edge). Hashes are [`content_hash`]
+/// of the frame-4450 decodes, verified byte-identical to the lane's
+/// texdumps (receipts/texdump-4450, -4455).
+const SHARP_TARGETS: [(u32, u32, u64); 2] = [
+    (256, 128, 0x041e_e7c4_f84c_3fb7),
+    (256, 256, 0x0943_a7ff_b9f4_f6e0),
+];
+
+/// Whether the decoded texture is one of the chrome-art targets.
+pub fn sharp_match(d: &Decoded) -> bool {
+    SHARP_TARGETS
+        .iter()
+        .any(|&(w, h, hash)| d.width == w && d.height == h && content_hash(w, h, &d.rgba) == hash)
+}
+
+/// Rebuild the texture at `scale`x (2, 4 or 8): RGB upsampled bilinearly
+/// (smooth chrome gradient), alpha upsampled bilinearly, smoothed along the
+/// edge, then re-sharpened only where the source has a true hard step. The
+/// smoothing (a ~1-source-texel box blur of the coverage) straightens the
+/// quantized stair path of the art's diagonal steps into the smooth line
+/// the artist drew; the narrow smoothstep after it makes that line a crisp
+/// ~1-screen-px edge instead of a blurry fringe. The reshaping is gated by
+/// the local contrast of the bilinear footprint: a full 0->1 step in the
+/// source texels gets the smoothstep, a soft gradient passes through
+/// untouched (the MCOMM art mixes hard cut-in edges with soft shading; only
+/// the hard edges are rebuilt). Coverage is relative to the texture's own
+/// maximum alpha (the bar art tops out at 0x80, the GS's 1.0), so the edge
+/// sits at the true half-covered texel. Sampling uses the same normalized
+/// UVs, so placement is unchanged; flat interiors round-trip within +-1
+/// level.
+pub fn sharpen(d: &Decoded, scale: u32) -> Decoded {
+    let scale = scale.clamp(2, 8);
+    let (w, h) = (d.width, d.height);
+    let (nw, nh) = (w * scale, h * scale);
+    let src = |x: i32, y: i32| -> [f32; 4] {
+        let x = x.clamp(0, w as i32 - 1) as usize;
+        let y = y.clamp(0, h as i32 - 1) as usize;
+        let v = d.rgba[y * w as usize + x];
+        [
+            (v & 0xff) as f32,
+            ((v >> 8) & 0xff) as f32,
+            ((v >> 16) & 0xff) as f32,
+            ((v >> 24) & 0xff) as f32,
+        ]
+    };
+    let amax = d
+        .rgba
+        .iter()
+        .map(|v| (v >> 24) & 0xff)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    // First pass: bilinear RGB and coverage (kept at full precision; the
+    // u8 packing happens after the reshape).
+    let mut rgba = Vec::with_capacity((nw * nh) as usize);
+    let mut cover = Vec::with_capacity((nw * nh) as usize);
+    let mut hard = Vec::with_capacity((nw * nh) as usize);
+    for oy in 0..nh {
+        // Output texel centres mapped back to source texel space: output
+        // centre (o+0.5)/scale sits at source (o+0.5)/scale-0.5, so the
+        // GPU's bilinear sample of the rebuild lands on the same source
+        // point the original bilinear sample would (no half-texel shift).
+        let sy = (oy as f32 + 0.5) / scale as f32 - 0.5;
+        let y0 = sy.floor() as i32;
+        let fy = (sy - y0 as f32).clamp(0.0, 1.0);
+        for ox in 0..nw {
+            let sx = (ox as f32 + 0.5) / scale as f32 - 0.5;
+            let x0 = sx.floor() as i32;
+            let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+            let (a, b, c, e) = (
+                src(x0, y0),
+                src(x0 + 1, y0),
+                src(x0, y0 + 1),
+                src(x0 + 1, y0 + 1),
+            );
+            let mut px = [0f32; 4];
+            for ch in 0..4 {
+                let top = a[ch] + (b[ch] - a[ch]) * fx;
+                let bot = c[ch] + (e[ch] - c[ch]) * fx;
+                px[ch] = top + (bot - top) * fy;
+            }
+            // `hard`: the source footprint's contrast in coverage units
+            // (1.0 across a binary 0->amax step, small in soft shading).
+            let flo = a[3].min(b[3]).min(c[3]).min(e[3]) / amax;
+            let fhi = a[3].max(b[3]).max(c[3]).max(e[3]) / amax;
+            cover.push((px[3] / amax).clamp(0.0, 1.0));
+            hard.push(((fhi - flo - 0.6) / 0.3).clamp(0.0, 1.0));
+            rgba.push(
+                (px[0].round().clamp(0.0, 255.0) as u32)
+                    | ((px[1].round().clamp(0.0, 255.0) as u32) << 8)
+                    | ((px[2].round().clamp(0.0, 255.0) as u32) << 16),
+            );
+        }
+    }
+    // Second pass: straighten, then re-sharpen. `blur` is a
+    // ~1.5-source-texel box average of the coverage: it irons the quantized
+    // stair jogs out of the 0.5 level set without moving straight edges.
+    // The narrow smoothstep (half width 0.10, under one screen px) turns
+    // the smoothed level set back into a crisp edge. Soft gradients
+    // (`hard` = 0) keep bilinear.
+    let hw = 0.10f32;
+    let r = scale as i32 + scale as i32 / 2;
+    let at = |v: &[f32], x: i32, y: i32| -> f32 {
+        let x = x.clamp(0, nw as i32 - 1) as usize;
+        let y = y.clamp(0, nh as i32 - 1) as usize;
+        v[y * nw as usize + x]
+    };
+    for oy in 0..nh {
+        for ox in 0..nw {
+            let x = ox as i32;
+            let y = oy as i32;
+            let mut acc = 0.0f32;
+            let mut n = 0u32;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    acc += at(&cover, x + dx, y + dy);
+                    n += 1;
+                }
+            }
+            let blurred = acc / n as f32;
+            let t = (blurred - (0.5 - hw)) / (2.0 * hw);
+            let t = t.clamp(0.0, 1.0);
+            let sharp = t * t * (3.0 - 2.0 * t);
+            let i = oy as usize * nw as usize + ox as usize;
+            let reshaped = cover[i] + (sharp - cover[i]) * hard[i];
+            rgba[i] |= ((reshaped * amax).round().clamp(0.0, 255.0) as u32) << 24;
+        }
+    }
+    Decoded {
+        width: nw,
+        height: nh,
+        rgba,
+    }
+}
+
+#[cfg(test)]
+mod sharp_tests {
+    use super::*;
+
+    fn grey(a: u32) -> u32 {
+        0x404040 | (a << 24)
+    }
+
+    #[test]
+    fn hash_is_stable_and_sized() {
+        let px = vec![grey(128); 256 * 128];
+        let h1 = content_hash(256, 128, &px);
+        assert_eq!(h1, content_hash(256, 128, &px));
+        assert_ne!(h1, content_hash(128, 256, &px));
+        let mut px2 = px.clone();
+        px2[1000] ^= 1;
+        assert_ne!(h1, content_hash(256, 128, &px2));
+    }
+
+    #[test]
+    fn sharpen_keeps_flats_and_size() {
+        for &a in &[0u32, 128] {
+            let d = Decoded {
+                width: 4,
+                height: 4,
+                rgba: vec![grey(a); 16],
+            };
+            let r = sharpen(&d, 4);
+            assert_eq!((r.width, r.height), (16, 16));
+            assert!(r.rgba.iter().all(|&v| (v >> 24) == a), "flat {a} survived");
+            assert!(r.rgba.iter().all(|&v| (v & 0xffffff) == 0x404040));
+        }
+    }
+
+    #[test]
+    fn sharpen_leaves_soft_gradients_alone() {
+        // A ramp spread over 8 texels never has a hard step in any 2x2
+        // footprint: the rebuild must round-trip it (bilinear in, bilinear
+        // out) within +-2 levels.
+        let mut px = Vec::new();
+        for _y in 0..4 {
+            for x in 0..8 {
+                px.push(grey((x * 128 / 7) as u32));
+            }
+        }
+        let r = sharpen(
+            &Decoded {
+                width: 8,
+                height: 4,
+                rgba: px,
+            },
+            4,
+        );
+        assert_eq!((r.width, r.height), (32, 16));
+        for y in 0..16 {
+            for x in 0..32 {
+                let want = (((x as f32 + 0.5) / 4.0 - 0.5) * 128.0 / 7.0).clamp(0.0, 128.0);
+                let got = ((r.rgba[y * 32 + x] >> 24) & 0xff) as f32;
+                assert!(
+                    (got - want).abs() <= 2.0,
+                    "soft ramp kept at {x},{y}: {got} vs {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sharpen_straightens_a_stair() {
+        // Alternating 128->0 steps (even rows at x=4, odd rows at x=5): the
+        // rebuild must put every row's crossing on the smoothed line, not
+        // on the quantized stair (source spread = 4 output texels).
+        let mut px = Vec::new();
+        for y in 0..8 {
+            let edge = if y % 2 == 0 { 4 } else { 5 };
+            for x in 0..8 {
+                px.push(grey(if x < edge { 128 } else { 0 }));
+            }
+        }
+        let r = sharpen(
+            &Decoded {
+                width: 8,
+                height: 8,
+                rgba: px,
+            },
+            4,
+        );
+        let mut crosses = Vec::new();
+        for y in 4..28 {
+            let mut cross = 0;
+            for x in 0..32 {
+                if ((r.rgba[y * 32 + x] >> 24) & 0xff) < 64 {
+                    cross = x;
+                    break;
+                }
+            }
+            crosses.push(cross);
+        }
+        let (lo, hi) = (crosses.iter().min().unwrap(), crosses.iter().max().unwrap());
+        assert!(hi - lo <= 3, "stair straightened: {crosses:?}");
+    }
+
+    #[test]
+    fn sharpen_edge_is_monotonic_and_narrow() {
+        // Hard 128->0 step down the middle; the rebuilt edge falls from
+        // full to empty within about one source texel of columns.
+        let mut px = Vec::new();
+        for _y in 0..8 {
+            for x in 0..8 {
+                px.push(grey(if x < 4 { 128 } else { 0 }));
+            }
+        }
+        let r = sharpen(
+            &Decoded {
+                width: 8,
+                height: 8,
+                rgba: px,
+            },
+            4,
+        );
+        let row = 4 * 4;
+        let alphas: Vec<u32> = (0..32)
+            .map(|x| (r.rgba[row * 32 + x] >> 24) & 0xff)
+            .collect();
+        assert!(alphas.iter().take(12).all(|&a| a == 128));
+        assert!(alphas.iter().skip(20).all(|&a| a == 0));
+        let mut prev = 129;
+        for &a in &alphas {
+            assert!(a <= prev);
+            prev = a;
+        }
+        assert!(alphas.contains(&128) && alphas.contains(&0));
+    }
+}
+
 #[cfg(test)]
 mod fingerprint_tests {
     use super::*;

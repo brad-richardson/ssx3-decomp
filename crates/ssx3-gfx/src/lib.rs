@@ -92,6 +92,22 @@ struct CachedTex {
     used: u64,
     /// Largest texel alpha (GS units).
     amax: u8,
+    /// The rebuilt copy (`SSX3_MENU_EDGE_SHARP`, pause-menu chrome art):
+    /// texture, view and largest alpha. Race draws always use the original.
+    sharp: Option<(wgpu::Texture, wgpu::TextureView, u8)>,
+}
+
+/// Which rebuild scale the pause-menu chrome art gets on a frame drawing
+/// a responsive menu screen (`menu`), if any: the knob forces it on
+/// (`Some(scale)`) or off (`Some(0)`); unset follows the frame (on at 4x
+/// while a menu screen is drawn, which only happens with menu aspect
+/// Dynamic; off while racing). Output-only: guest untouched.
+fn sharp_scale(menu: bool) -> Option<u32> {
+    match debug::get().menu_edge_sharp {
+        None => menu.then_some(4),
+        Some(0) => None,
+        Some(n) => Some(n.clamp(2, 8)),
+    }
 }
 
 pub struct Inner {
@@ -1030,11 +1046,22 @@ impl Inner {
     /// Plan the frame's VU1 calls: split into chunks (see `VuPlan`), each
     /// with the VU memory it starts from.
 
-    fn texture(&mut self, info: u32, texa: u64, mem: &dyn Mem) -> Option<(wgpu::TextureView, u8)> {
+    fn texture(
+        &mut self,
+        info: u32,
+        texa: u64,
+        mem: &dyn Mem,
+        scale: Option<u32>,
+    ) -> Option<(wgpu::TextureView, u8)> {
         let key = self.texkeys.key(mem, info, texa);
         let frame = self.stats.frames;
         if let Some(t) = self.texcache.get_mut(&key) {
             t.used = frame;
+            if scale.is_some() {
+                if let Some((_, view, amax)) = &t.sharp {
+                    return Some((view.clone(), *amax));
+                }
+            }
             return Some((t.view.clone(), t.amax));
         }
         let Some(d) = tex::decode(mem, info, texa) else {
@@ -1067,7 +1094,31 @@ impl Inner {
                 );
             }
         }
-        let levels: &[tex::Decoded] = replaced.as_deref().unwrap_or(std::slice::from_ref(&d));
+        // Lane-only pause-menu chrome rebuild: the upload keeps the
+        // original (race draws always sample it, byte-identical); the
+        // rebuilt copy is made beside it when this texture is one of the
+        // chrome targets and the frame wants it (a menu screen is drawn).
+        let sharp: Option<tex::Decoded> = match (scale, &replaced) {
+            (Some(scale), None) if tex::sharp_match(&d) => {
+                let r = tex::sharpen(&d, scale);
+                eprintln!(
+                    "[gfx] menu-edge-sharp: frame {} info {:#x} rebuilt {}x{} content {:#x} at {}x",
+                    frame,
+                    info,
+                    d.width,
+                    d.height,
+                    tex::content_hash(d.width, d.height, &d.rgba),
+                    scale,
+                );
+                Some(r)
+            }
+            _ => None,
+        };
+        let levels: &[tex::Decoded] = match (&replaced, &sharp) {
+            (Some(r), _) => r,
+            (None, Some(s)) => std::slice::from_ref(s),
+            (None, None) => std::slice::from_ref(&d),
+        };
         let t = self.dev.create_texture(&wgpu::TextureDescriptor {
             label: Some("ssx3-gfx tex"),
             size: wgpu::Extent3d {

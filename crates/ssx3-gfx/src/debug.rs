@@ -30,6 +30,12 @@ pub struct Dbg {
     /// `SSX3_GFX_KEYED=0`: no keyed pipelines (`draw::FragKey`): every draw
     /// takes the generic one.
     pub no_keyed: bool,
+    /// `SSX3_MENU_EDGE_SHARP` (lane-only dev override; output-only: guest
+    /// untouched): unset = automatic (rebuild the pause-menu chrome art at
+    /// 4x only on frames drawing a responsive menu screen, which only
+    /// happens with menu aspect Dynamic); `0` = never rebuild (exact path);
+    /// `<scale>` (2, 4 or 8) = always rebuild at that scale (A/B override).
+    pub menu_edge_sharp: Option<u32>,
 }
 
 pub fn get() -> &'static Dbg {
@@ -84,6 +90,7 @@ pub fn get() -> &'static Dbg {
             planlog: var("SSX3_GFX_PLANLOG").and_then(|v| u64::from_str_radix(&v, 16).ok()),
             vucheck: var("SSX3_GFX_VUCHECK").is_some(),
             no_keyed: var("SSX3_GFX_KEYED").is_some_and(|v| v == "0"),
+            menu_edge_sharp: var("SSX3_MENU_EDGE_SHARP").map(|v| v.parse().ok()).unwrap_or(None),
         }
     })
 }
