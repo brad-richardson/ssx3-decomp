@@ -12,6 +12,7 @@
 //! the stock PASS field. A local per-install DID binds the buddy login.
 
 mod health;
+mod record;
 mod relay;
 mod state_sync;
 mod time_util;
@@ -74,6 +75,17 @@ struct Config {
     health: HealthCfg,
     #[serde(default)]
     state_sync: StateSyncCfg,
+    #[serde(default)]
+    referee: RefereeCfg,
+}
+
+/// Session records for a referee (off unless `spool_dir` is set): one file
+/// per relayed pair with its `+ses` fields, every game packet the relay
+/// forwards and both post-race reports (`ssx3_lobby_proto::record`).
+#[derive(Debug, Deserialize, Clone, Default)]
+struct RefereeCfg {
+    #[serde(default)]
+    spool_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -618,6 +630,7 @@ impl Default for Config {
             session: SessionCfg::default(),
             health: HealthCfg::default(),
             state_sync: StateSyncCfg::default(),
+            referee: RefereeCfg::default(),
         }
     }
 }
@@ -693,6 +706,9 @@ struct State {
     egress_bytes_total: AtomicU64,
     /// Global egress token bucket shared by all relay tasks.
     egress_bucket: Mutex<relay::TokenBucket>,
+    /// Persona -> (its last pairing's WHEN stamp, that pair's session
+    /// record), so a later `rank` report lands in the right record.
+    records: Mutex<HashMap<String, (String, Arc<record::Recorder>)>>,
 }
 
 fn new_guid() -> String {
@@ -1439,6 +1455,21 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                 }
             }
             "rank" => {
+                // The report goes into the record of the pairing it names
+                // (WHEN), under the session's own persona, not the REPT field.
+                if let Some(persona) = &persona {
+                    let entry = state.records.lock().unwrap().get(persona).cloned();
+                    if let Some((when, rec)) = entry {
+                        if msg.get("WHEN") == Some(when.as_str()) {
+                            let pairs: Vec<(&str, &str)> = msg
+                                .pairs
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), v.as_str()))
+                                .collect();
+                            rec.rank(persona, &pairs);
+                        }
+                    }
+                }
                 let _ = gsend(&wr, types::RANK, types::SUB_ZERO, &[], &[]).await;
             }
             "~png" => {
@@ -1789,6 +1820,28 @@ async fn try_pair(state: &Arc<State>) {
         .lock()
         .unwrap()
         .insert(name.clone(), pair.clone());
+    // A session record for the referee, when a spool directory is set and
+    // the pair goes through the relay (the only path the lobby can tap).
+    let recorder = match (&state.cfg.referee.spool_dir, pair.relay_port) {
+        (Some(dir), Some(_)) => match record::Recorder::create(dir, &name) {
+            Ok(rec) => {
+                let mut records = state.records.lock().unwrap();
+                // Bounded: one entry per persona; a full map forgets the lot.
+                if records.len() >= 2 * state.cfg.limits.max_sessions {
+                    records.clear();
+                }
+                for who in [&a_name, &b_name] {
+                    records.insert(who.clone(), (pair.when.clone(), rec.clone()));
+                }
+                Some(rec)
+            }
+            Err(_err) => {
+                warn!("session record not created; pair runs unrecorded");
+                None
+            }
+        },
+        _ => None,
+    };
     if let (Some(port), Some(sock), Some(tokens)) =
         (pair.relay_port, relay_socket, pair.relay_tokens.clone())
     {
@@ -1808,6 +1861,7 @@ async fn try_pair(state: &Arc<State>) {
                 },
             ],
             Some([a_name.clone(), b_name.clone()]),
+            recorder.clone(),
         );
     }
     let track = pick_track(
@@ -1822,6 +1876,9 @@ async fn try_pair(state: &Arc<State>) {
         let body = ses_pairs_for(&pair, &who, &addr, &from, &track, &mode);
         let refs: Vec<(&str, &str)> = body.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let wire = ssx3_lobby_proto::encode(types::SES, types::SUB_ZERO, &refs, &[]);
+        if let Some(rec) = &recorder {
+            rec.ses((who != pair.a) as u8, &refs);
+        }
         let writer = state
             .games
             .lock()
@@ -2186,6 +2243,7 @@ fn build_state(cfg: Config, ports: Vec<u16>, server_key: String) -> Arc<State> {
         wire_budget: tokio::sync::Semaphore::new(1024 * 1024),
         egress_bytes_total: AtomicU64::new(0),
         egress_bucket: Mutex::new(egress_bucket),
+        records: Mutex::new(HashMap::new()),
     })
 }
 
@@ -2568,6 +2626,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relayed_pair_is_recorded_for_the_referee() {
+        let port_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = port_socket.local_addr().unwrap().port();
+        drop(port_socket);
+        let spool = std::env::temp_dir().join(format!("ssx3-referee-test-{port}"));
+        let (mut cfg, _) = test_cfg("always");
+        cfg.relay.port_start = port;
+        cfg.relay.port_end = port;
+        cfg.referee.spool_dir = Some(spool.to_string_lossy().into_owned());
+        let state = build_state(cfg, vec![port], "testkey".into());
+        let ll = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (lp, gp, bp) = (
+            ll.local_addr().unwrap().port(),
+            gl.local_addr().unwrap().port(),
+            bl.local_addr().unwrap().port(),
+        );
+        *state.game_port.lock().unwrap() = gp;
+        *state.buddy_port.lock().unwrap() = bp;
+        serve(ll, state.clone(), "lobby");
+        serve(gl, state.clone(), "game");
+        serve(bl, state.clone(), "buddy");
+        let (mut ga, _ba) = login(&state, lp, gp, bp, "refa").await;
+        let (mut gb, _bb) = login(&state, lp, gp, bp, "refb").await;
+        ga.send(types::QUIK, &[("KIND", "DeathRace")]).await;
+        let qa = ga.recv().await;
+        ga.expect(&qa, "quik");
+        gb.send(types::QUIK, &[("KIND", "DeathRace")]).await;
+        let qb = gb.recv().await;
+        gb.expect(&qb, "quik");
+        let sa = ga.recv().await;
+        let sb = gb.recv().await;
+        ga.expect(&sa, "+ses");
+        gb.expect(&sb, "+ses");
+        let ua = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ub = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("127.0.0.1:{port}");
+        enroll(&ua, &relay, b'0', sa.get("RLYTOK").unwrap()).await;
+        enroll(&ub, &relay, b'1', sb.get("RLYTOK").unwrap()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Link chatter is forwarded but not recorded; game packets are, in
+        // forwarding order, with the sender's role.
+        let mut tmp = [0u8; 128];
+        for (from, to, datagram) in [
+            (&ub, &ua, &b"O5HI"[..]),
+            (&ua, &ub, b"O5OK"),
+            (&ub, &ua, b"O5PK\x05\x00\x05\x01\xaa"),
+            (&ua, &ub, b"O5PK\x04\x00\x05\x00"),
+            (&ua, &ub, b"O5KA"),
+        ] {
+            from.send_to(datagram, &relay).await.unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), to.recv_from(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&tmp[..n], datagram);
+        }
+        // A report naming this pairing lands in the record under the
+        // session's persona; one naming another pairing does not.
+        gb.send(
+            types::RANK,
+            &[("WHEN", "1999.01.01 00:00:00"), ("FINISH0", "9")],
+        )
+        .await;
+        let ack = gb.recv().await;
+        gb.expect(&ack, "rank");
+        ga.send(
+            types::RANK,
+            &[
+                ("WHEN", sa.get("WHEN").unwrap()),
+                ("REPT", "someone-else"),
+                ("FINISH0", "1"),
+            ],
+        )
+        .await;
+        let ack = ga.recv().await;
+        ga.expect(&ack, "rank");
+        let path = spool.join(format!("{}.rec", sa.get("NAME").unwrap()));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&spool);
+        assert!(!text.contains(sa.get("RLYTOK").unwrap()));
+        let rec = ssx3_lobby_proto::record::Record::parse(&text).unwrap();
+        assert_eq!(rec.ses_field(0, "SELF"), sa.get("SELF"));
+        assert_eq!(rec.ses_field(1, "SELF"), sb.get("SELF"));
+        assert_eq!(rec.ses_field(0, "P1"), sa.get("P1"));
+        assert_eq!(rec.ses_field(1, "RLYTOK"), None);
+        let packets: Vec<(u8, &[u8])> = rec
+            .packets
+            .iter()
+            .map(|p| (p.role, p.bytes.as_slice()))
+            .collect();
+        assert_eq!(
+            packets,
+            vec![
+                (1, &b"\x05\x00\x05\x01\xaa"[..]),
+                (0, &b"\x04\x00\x05\x00"[..])
+            ]
+        );
+        assert!(rec.packets[0].micros <= rec.packets[1].micros);
+        assert_eq!(rec.ranks.len(), 1);
+        assert_eq!(rec.ranks[0].persona, sa.get("SELF").unwrap());
+        assert!(rec.ranks[0]
+            .fields
+            .contains(&("FINISH0".to_string(), "1".to_string())));
+    }
+
+    #[tokio::test]
     async fn invalid_stream_does_not_prevent_relay_reap() {
         let (mut cfg, _) = test_cfg("always");
         cfg.relay.idle_timeout_secs = 1;
@@ -2590,6 +2757,7 @@ mod tests {
                     expected_ip: "127.0.0.1".parse().unwrap(),
                 },
             ],
+            None,
             None,
         );
         for _ in 0..14 {

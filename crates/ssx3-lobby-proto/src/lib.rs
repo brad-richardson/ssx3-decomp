@@ -14,10 +14,17 @@
 //! A body may also carry non-`KEY=value` stray lines (the `news`
 //! MOTD, e.g. `WIP Server`); strays are preserved, never dropped.
 
+/// The race link's packets as the relay forwards them (the game's own
+/// lockstep link, for the referee).
+pub mod link;
+
 /// SSXNP v2 netplay codec (framing + message set), plus the state-sync
 /// extension (`KIND_STATE`, `KIND_EVENT`, `REASON_STATE_TIMEOUT`).
 /// Wired from np-referee-p1 `5302992`; the v2 base is untouched.
 pub mod netplay;
+
+/// The session record a referee replays (written by the lobby's relay tap).
+pub mod record;
 
 use std::str::Utf8Error;
 

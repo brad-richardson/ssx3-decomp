@@ -116,6 +116,15 @@ quick_mode = 0
 # Fixed server SKEY hex; empty = minted once at startup.
 server_key = ""
 
+[referee]
+# Session records for a referee: with a directory here, every relayed
+# pair gets one file `<session>.rec` holding the `+ses` fields sent to
+# each player (without the relay and session tokens), every game packet
+# the relay forwards, and the players' post-race `rank` reports. The game
+# replays one with SSX3_REFEREE=<file> (docs/options.md). Unset: nothing
+# is written.
+# spool_dir = "records"
+
 [state_sync]
 # Quick Play netplay (online-v0-1): 120<->120 matchmaking, START barrier,
 # STATE relay and canonical results. lobby-load-1: fixed dedicated port

@@ -128,8 +128,10 @@ pub fn spawn(
     sock: UdpSocket,
     roles: [Role; 2],
     members: Option<[String; 2]>,
+    recorder: Option<Arc<super::record::Recorder>>,
 ) {
     tokio::spawn(async move {
+        let opened = Instant::now();
         let idle = Duration::from_secs(state.cfg.relay.idle_timeout_secs);
         let mut idle_deadline = Instant::now() + idle;
         let hard_deadline = Instant::now() + Duration::from_secs(3600);
@@ -282,6 +284,12 @@ pub fn spawn(
             idle_deadline = now + idle;
             if let Some(dst) = endpoints[1 - role] {
                 if sock.send_to(data, dst).await.is_ok() {
+                    // The referee's tap: each game packet that reached the
+                    // other side, in forwarding order.
+                    if let (Some(rec), b"O5PK") = (&recorder, &data[..4]) {
+                        let micros = now.duration_since(opened).as_micros() as u64;
+                        rec.packet(role as u8, micros, &data[4..]);
+                    }
                     forwarded += 1;
                     forwarded_bytes += cost as u64;
                     state
@@ -294,6 +302,12 @@ pub fn spawn(
             port,
             forwarded, forwarded_bytes, dropped, registered, "relay down"
         );
+        if let Some(rec) = &recorder {
+            rec.end(&[
+                ("forwarded", &forwarded.to_string()),
+                ("dropped", &dropped.to_string()),
+            ]);
+        }
         state.pairs.lock().unwrap().remove(&pair_name);
         // Post-pair grace cover (lobby-buddy-1): results screen and
         // rematch browsing send nothing on either TCP.

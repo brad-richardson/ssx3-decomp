@@ -24,6 +24,13 @@ and a config that names no `bind`, serve this machine only. `[state_sync]` (off 
 separate UDP service for a state-relay netplay client that is not part of
 this repository.
 
+With `[referee] spool_dir` set, the relay also writes a session record
+of every relayed race (the pairing, each forwarded game packet, the
+post-race reports). `SSX3_REFEREE=<file>` has the game replay one
+headless and compare its own simulation with what both players reported
+(`docs/options.md`). A prototype: the records hold player names and
+inputs, and nothing prunes the directory.
+
 Never point the game or this server at EA's or anyone else's servers.
 
 Licence: imported from Brad Richardson's `ssx3-120` repository
