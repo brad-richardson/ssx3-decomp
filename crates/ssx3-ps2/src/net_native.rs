@@ -4,6 +4,7 @@
 //! On with `SSX3_ONLINE=<host>:<port>` (the lobby to use); without it there is no service and
 //! the game's transport stays as it was. `SSX3_TRACE_SIF` logs the requests.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,17 @@ pub fn rpc(
     Some([answer.status, n as u32, 0])
 }
 
+/// VBlanks the front end has timed itself and that are still to come ([`runner_times`]).
+static TIMED: AtomicU32 = AtomicU32::new(0);
+
+/// A front end that paces the game (`Engine::pace`) has just timed the next `vblanks` VBlanks
+/// itself: those are not held here. Every other VBlank is: all of them under a runner that
+/// only steps (headless), and under a pacing front end the ones a step spans beyond its
+/// first (the game's waits). So each VBlank has one owner of its timing.
+pub fn runner_times(vblanks: u32) {
+    TIMED.store(vblanks, Ordering::Relaxed);
+}
+
 /// Once the game has started the network interface, its VBlanks (this is called at each) come
 /// no faster than the console's: the lobby and the other player run in real time, and the
 /// game's waits (loading, waiting for the other player) otherwise pass at host speed, with
@@ -73,6 +85,12 @@ fn keep_real_time() {
     static DUE: Mutex<Option<Instant>> = Mutex::new(None);
     let mut due = DUE.lock().unwrap();
     let now = Instant::now();
+    let timed = TIMED.load(Ordering::Relaxed);
+    if timed > 0 {
+        TIMED.store(timed - 1, Ordering::Relaxed);
+        *due = Some(now + VBLANK);
+        return;
+    }
     let at = match *due {
         Some(at) if at > now => {
             std::thread::sleep(at - now);
