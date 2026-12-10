@@ -5010,6 +5010,21 @@ pub fn buddy_man_update(c: &mut Cpu) {
     })
 }
 
+/// The shared login manager's account name and password: 16 characters and a NUL each.
+pub(crate) const ACCOUNT_NAME: u32 = 0x0053_6760;
+pub(crate) const ACCOUNT_PASSWORD: u32 = 0x0053_6771;
+pub(crate) const ACCOUNT_STRING_SIZE: u32 = 0x11;
+
+/// With the host network service on (`SSX3_ONLINE`) and no account loaded from the memory
+/// card, the shared login manager takes the service's account (requests 2 and 3: name,
+/// password), so the login screen offers it and nothing is saved.
+pub(crate) fn host_account(c: &mut Cpu) {
+    if c.bus.read8(ACCOUNT_NAME) == 0 {
+        ssx3_game_sys::dirtyrpc::account(c, 2, ACCOUNT_NAME, ACCOUNT_STRING_SIZE);
+        ssx3_game_sys::dirtyrpc::account(c, 3, ACCOUNT_PASSWORD, ACCOUNT_STRING_SIZE);
+    }
+}
+
 /// `void cSharedLoginMan_SetAccountName(cSharedLoginMan* this, const char*
 /// name)` (0x265f18): clear the 17-byte account-name buffer and copy `name`
 /// into it.

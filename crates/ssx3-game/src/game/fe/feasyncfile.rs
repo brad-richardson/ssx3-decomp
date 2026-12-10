@@ -8093,6 +8093,7 @@ pub fn c_fe_state_net_news_v32(c: &mut Cpu) {
 /// start its thread and initialise the net state.
 pub fn c_fe_state_login_init(c: &mut Cpu) {
     guest(c, |c| {
+        crate::game::dirtysock::tagsunk::host_account(c);
         c.cycles += 16;
         let frame = Frame::open(c, 0x30);
         frame.save(c, S1, 0x10);

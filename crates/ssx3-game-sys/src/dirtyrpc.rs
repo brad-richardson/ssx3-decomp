@@ -273,6 +273,12 @@ pub fn online(c: &mut Cpu) -> bool {
     service(c, 0, [0; 2], (0, 0), (0, 0)).is_some()
 }
 
+/// The host network service's account string `which` (2 the name, 3 the password) as a C
+/// string of at most `room` bytes at `at`. False when the service is off or gave none.
+pub fn account(c: &mut Cpu, which: u32, at: u32, room: u32) -> bool {
+    matches!(service(c, which, [0; 2], (0, 0), (at, room)), Some([0, n, _]) if n > 0)
+}
+
 /// `DirtyRpc_Startup` with the host network service in the IOP's place: the state block as
 /// the old bring-up left it once the IOP had answered (regions, an empty ring starting at
 /// index 1, request ids from 1), the VBlank handler that keeps the clock, and the started

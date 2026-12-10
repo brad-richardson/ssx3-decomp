@@ -29,8 +29,15 @@ pub const fn fourcc(s: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*s)
 }
 
-/// The ids below this are not functions: 0 asks whether the service is on, 1 is the table.
+/// The ids below this are not functions: 0 asks whether the service is on, 1 is the table,
+/// 2 and 3 are the account the service logs in with (name, password; C strings).
 pub const FUNCTION_TABLE: u32 = 1;
+pub const ACCOUNT_NAME: u32 = 2;
+pub const ACCOUNT_PASSWORD: u32 = 3;
+
+/// The account's password. The lobby this is for takes any (it keeps no accounts); the game
+/// only needs one to be set.
+const PASSWORD: &str = "anonymous";
 const FIRST_FUNCTION: u32 = 0x100;
 
 /// The functions `DRTYSCKF.IRX` registers, as (service, function); a function's id is
@@ -175,6 +182,12 @@ impl Net {
         self.server
     }
 
+    /// The account name of this run: generated from the device id, so two runs differ and
+    /// nothing is kept on the memory card. The game's account names hold 16 characters.
+    pub fn account_name(&self) -> String {
+        format!("Rider{}", self.device[..6].to_ascii_uppercase())
+    }
+
     /// The function table as the game reads it: 16-byte entries of index, service, function
     /// and the function's id, little-endian.
     pub fn table() -> Vec<u8> {
@@ -204,6 +217,18 @@ impl Net {
                 status: FUNCTIONS.len() as u32,
                 out: table,
             };
+        }
+        if id == ACCOUNT_NAME || id == ACCOUNT_PASSWORD {
+            let mut out = if id == ACCOUNT_NAME {
+                self.account_name().into_bytes()
+            } else {
+                PASSWORD.as_bytes().to_vec()
+            };
+            out.push(0);
+            if room < out.len() {
+                return Answer::default();
+            }
+            return Answer { status: 0, out };
         }
         let Some((service, function)) = id
             .checked_sub(FIRST_FUNCTION)
@@ -674,6 +699,21 @@ mod tests {
         assert_eq!(&got, one);
         let stat = n.call(id(b"sess", b"stat"), [h, 0], &[], 32).out;
         assert_eq!(&stat[2..4], &server.port().to_be_bytes());
+    }
+
+    #[test]
+    fn account_is_generated_per_run_and_fits_the_game() {
+        let mut n = Net::new("127.0.0.1:1", false).unwrap();
+        let name = n.call(ACCOUNT_NAME, [0, 0], &[], 17).out;
+        assert_eq!(name.last(), Some(&0));
+        assert!(name.len() <= 17 && name.starts_with(b"Rider"));
+        assert!(name[..name.len() - 1].iter().all(u8::is_ascii_alphanumeric));
+        assert_eq!(
+            n.call(ACCOUNT_PASSWORD, [0, 0], &[], 17).out,
+            b"anonymous\0"
+        );
+        // No room, no string.
+        assert!(n.call(ACCOUNT_NAME, [0, 0], &[], 4).out.is_empty());
     }
 
     #[test]
