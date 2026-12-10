@@ -2692,9 +2692,9 @@ pub fn input_sync_unpack_sample(c: &mut Cpu) {
         if !none {
             c.cycles += 4;
             c.lwc1(1, gp(c, -0x5160));
-            c.g[T1][0] = sx(src.wrapping_add(4));
+            c.g[T1][0] = sx(dst.wrapping_add(4));
             c.g[A3][0] = c.g[S2][0];
-            c.g[A2][0] = sx(src.wrapping_add(1));
+            c.g[A2][0] = sx(dst.wrapping_add(1));
             loop {
                 c.cycles += 8;
                 c.g[V0][0] = sx((((c.g[A1][0] as u32) as i32) >> 3) as u32);
@@ -7520,11 +7520,12 @@ pub(crate) mod tests {
                 c.g[A0][0] = 0;
                 c.g[A1][0] = src as u64;
                 c.g[A2][0] = dst as u64;
+                // The packed sample is the third argument: count, three mask bytes, the values.
                 let count = (seed % 5) as u32;
-                c.bus.write8(src, count as u8);
+                c.bus.write8(dst, count as u8);
                 for i in 0..4 {
-                    c.bus.write8(src + 1 + i, (seed >> i) as u8);
-                    c.bus.write8(src + 4 + i, 0x10 + i as u8);
+                    c.bus.write8(dst + 1 + i, (seed >> i) as u8);
+                    c.bus.write8(dst + 4 + i, 0x10 + i as u8);
                 }
             },
         );
