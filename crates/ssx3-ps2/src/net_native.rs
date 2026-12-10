@@ -5,6 +5,7 @@
 //! the game's transport stays as it was. `SSX3_TRACE_SIF` logs the requests.
 
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ssx3_net::Net;
 
@@ -48,6 +49,9 @@ pub fn rpc(
         for (at, bytes) in net.pump() {
             c.bus.write_bytes(at & PHYSICAL, &bytes);
         }
+        if net.started() {
+            keep_real_time();
+        }
         return Some([0; 3]);
     }
     let bytes = c.bus.read_bytes(data, size as usize);
@@ -60,8 +64,21 @@ pub fn rpc(
     Some([answer.status, n as u32, 0])
 }
 
-/// Has the game started the network interface? From then on a run keeps real time (the
-/// headless runner paces itself), since the lobby and the other player do.
-pub fn started() -> bool {
-    service().lock().unwrap().as_ref().is_some_and(Net::started)
+/// Once the game has started the network interface, its VBlanks (this is called at each) come
+/// no faster than the console's: the lobby and the other player run in real time, and the
+/// game's waits (loading, waiting for the other player) otherwise pass at host speed, with
+/// the VBlanks they span, and time out on them. A late VBlank is not caught up.
+fn keep_real_time() {
+    const VBLANK: Duration = Duration::from_nanos(16_683_350);
+    static DUE: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut due = DUE.lock().unwrap();
+    let now = Instant::now();
+    let at = match *due {
+        Some(at) if at > now => {
+            std::thread::sleep(at - now);
+            at
+        }
+        _ => now,
+    };
+    *due = Some(at + VBLANK);
 }
