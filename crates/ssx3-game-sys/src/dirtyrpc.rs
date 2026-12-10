@@ -247,6 +247,8 @@ const HEADER_FUNCTION: u32 = 0xc;
 const FLAG_LIST: u32 = 2;
 /// The VBlank-start interrupt and the transport's handler for it (`DirtyRpc_IntcHandler`).
 const INTC_VBLANK_START: u32 = 2;
+/// The host network service's periodic-work request (see `SifRpc::DirtySock`).
+const PUMP: u32 = 4;
 const INTC_HANDLER_ENTRY: u32 = 0x003f_4410;
 
 fn service(
@@ -326,13 +328,16 @@ pub fn startup(c: &mut Cpu) -> u32 {
 }
 
 /// `DirtyRpc_IntcHandler` (0x3f4410) as a native handler: add the Count ticks since the last
-/// VBlank to the transport's 64-bit total and latch Count (`NetTick` reads both).
+/// VBlank to the transport's 64-bit total and latch Count (`NetTick` reads both). The host
+/// network service does its periodic work here too (request 4): what the IOP side did on its
+/// own between requests, such as filling the race link's receive records.
 pub fn clock_handler(c: &mut Cpu, _cause: u32, state: u32) -> u32 {
     let count = c.cycles as u32;
     let since = count.wrapping_sub(rd(c, state + CLOCK_COUNT));
     let total = c.bus.read64(state + CLOCK_TOTAL).wrapping_add(since as u64);
     c.bus.write64(state + CLOCK_TOTAL, total);
     wr(c, state + CLOCK_COUNT, count);
+    service(c, PUMP, [0; 2], (0, 0), (0, 0));
     0
 }
 

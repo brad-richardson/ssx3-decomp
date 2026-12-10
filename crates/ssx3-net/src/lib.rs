@@ -13,12 +13,15 @@
 //! | `name` | look up, done, free, address | every name resolves to the configured server |
 //! | `sess` | create, destroy, status, connect, disconnect, send, receive | a TCP connection to the configured server; receive hands over one lobby message at a time |
 //! | `ping` | create, destroy, request, response | a request is echoed two polls later |
-//! | `http`, `mngl`, `gmlk`, `gmut` | (web fetch, NAT traversal, the race link and its set-up) | handles only; nothing behind them yet |
+//! | `gmut`, `gmlk` | the race link and its set-up | UDP through the lobby's relay ([`link`]) |
+//! | `http`, `mngl` | (web fetch, NAT traversal) | handles only; nothing behind them |
 //!
 //! The server is `SSX3_ONLINE=<host>:<port>`: the only address this crate ever dials. The port
 //! stands in for the game's own lobby port; the ports the lobby then names are dialled as
 //! given. Without the variable there is no service. The account it logs in with is generated
 //! per run ([`Net::account_name`]); nothing is read from or written to the memory card.
+
+pub mod link;
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -31,10 +34,12 @@ pub const fn fourcc(s: &[u8; 4]) -> u32 {
 }
 
 /// The ids below this are not functions: 0 asks whether the service is on, 1 is the table,
-/// 2 and 3 are the account the service logs in with (name, password; C strings).
+/// 2 and 3 are the account the service logs in with (name, password; C strings), 4 is the
+/// periodic work ([`Net::pump`]).
 pub const FUNCTION_TABLE: u32 = 1;
 pub const ACCOUNT_NAME: u32 = 2;
 pub const ACCOUNT_PASSWORD: u32 = 3;
+pub const PUMP: u32 = 4;
 
 /// The account's password. The lobby this is for takes any (it keeps no accounts); the game
 /// only needs one to be set.
@@ -120,18 +125,27 @@ const AF_INET: u8 = 2;
 /// A ping is answered on the second response poll after its request.
 const PING_POLLS: u32 = 2;
 
-/// One request's answer: the status word and the bytes for the caller's output buffer.
+/// One request's answer: the status word, the bytes for the caller's output buffer, and
+/// bytes to put elsewhere in the game's memory (the race link's status areas and records).
 #[derive(Debug, Default, PartialEq)]
 pub struct Answer {
     pub status: u32,
     pub out: Vec<u8>,
+    pub writes: Vec<link::Write>,
 }
 
 impl Answer {
     fn status(status: u32) -> Self {
         Self {
             status,
-            out: Vec::new(),
+            ..Self::default()
+        }
+    }
+
+    fn out(out: Vec<u8>) -> Self {
+        Self {
+            out,
+            ..Self::default()
         }
     }
 }
@@ -158,6 +172,7 @@ pub struct Net {
     pings: HashMap<u32, Ping>,
     /// A random id for this run, added to the login messages (the lobby keys names on it).
     device: String,
+    links: link::Links,
 }
 
 impl Net {
@@ -176,11 +191,24 @@ impl Net {
             sessions: HashMap::new(),
             pings: HashMap::new(),
             device: random_hex(),
+            links: link::Links::new(*server.ip(), trace),
         })
     }
 
     pub fn server(&self) -> SocketAddrV4 {
         self.server
+    }
+
+    /// Has the game started the network interface (`netw/star`)? From then on it runs
+    /// against real time (the lobby's and the other player's).
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    /// The periodic work (every VBlank): the race links' traffic. Returns the bytes to put
+    /// in the game's memory.
+    pub fn pump(&mut self) -> Vec<link::Write> {
+        self.links.pump()
     }
 
     /// The account name of this run: generated from the device id, so two runs differ and
@@ -217,6 +245,7 @@ impl Net {
             return Answer {
                 status: FUNCTIONS.len() as u32,
                 out: table,
+                ..Answer::default()
             };
         }
         if id == ACCOUNT_NAME || id == ACCOUNT_PASSWORD {
@@ -229,7 +258,7 @@ impl Net {
             if room < out.len() {
                 return Answer::default();
             }
-            return Answer { status: 0, out };
+            return Answer::out(out);
         }
         let Some((service, function)) = id
             .checked_sub(FIRST_FUNCTION)
@@ -255,10 +284,13 @@ impl Net {
                 let quiet = f == b"resp" && a.out.is_empty();
                 (a, quiet)
             }
-            // A handle for each object; nothing behind it yet.
+            (b"gmut", f) => {
+                let a = self.connection(f, args);
+                (a, f == b"comp")
+            }
+            (b"gmlk", f) => (self.packet_link(f, args, data, room), f != b"crea"),
+            // A handle for each object; nothing behind it.
             (_, b"crea") => (Answer::status(self.handle()), false),
-            // The race link's "is the peer connected" poll: never, without a link.
-            (b"gmut", b"comp") => (Answer::default(), true),
             _ => (Answer::default(), false),
         };
         if self.trace && !poll {
@@ -298,10 +330,7 @@ impl Net {
                     b"host" => Answer::status(2 * up),
                     b"conn" | b"onln" => Answer::status(up),
                     b"addr" => Answer::status(up * u32::from(Ipv4Addr::LOCALHOST)),
-                    b"macx" if room >= MAC.len() => Answer {
-                        status: 0,
-                        out: MAC.to_vec(),
-                    },
+                    b"macx" if room >= MAC.len() => Answer::out(MAC.to_vec()),
                     _ => Answer::default(),
                 };
             }
@@ -322,6 +351,7 @@ impl Net {
                 return Answer {
                     status: 1,
                     out: entry,
+                    ..Answer::default()
                 };
             }
             _ => {}
@@ -342,6 +372,7 @@ impl Net {
                     } else {
                         Vec::new()
                     },
+                    ..Answer::default()
                 }
             }
             _ => Answer::default(),
@@ -384,7 +415,7 @@ impl Net {
                         }
                     }
                 }
-                Answer { status: 0, out }
+                Answer::out(out)
             }
             b"send" => {
                 let wire = with_device(data, &self.device);
@@ -395,14 +426,18 @@ impl Net {
                     .is_some_and(|stream| send_all(stream, &wire));
                 Answer::status(if sent { data.len() as u32 } else { 0 })
             }
-            b"recv" => Answer {
-                status: 0,
-                out: self
+            b"recv" => {
+                let message = self
                     .sessions
                     .get_mut(&handle)
                     .and_then(|s| s.receive(room))
-                    .unwrap_or_default(),
-            },
+                    .unwrap_or_default();
+                // A pairing names the relay route of its race link.
+                if message.starts_with(b"+ses") {
+                    self.links.route = link::Route::of(&message);
+                }
+                Answer::out(message)
+            }
             _ => Answer::default(),
         }
     }
@@ -448,6 +483,62 @@ impl Net {
         }
     }
 
+    /// `gmut`: the connection to the other player (`args[0]` its handle, `args[1]` the mode
+    /// on connect).
+    fn connection(&mut self, function: &[u8; 4], args: [u32; 2]) -> Answer {
+        match function {
+            b"crea" => return Answer::status(self.handle()),
+            b"conn" => self.links.connect(args[0], args[1]),
+            b"comp" => return Answer::status(self.links.complete(args[0])),
+            b"dest" => self.links.destroy(args[0]),
+            _ => {}
+        }
+        Answer::default()
+    }
+
+    /// `gmlk`: the packet link (`args[0]` its handle; on create the connection's reference
+    /// and `args[1]` the buffer size; on receive `args[1]` the record's address).
+    fn packet_link(
+        &mut self,
+        function: &[u8; 4],
+        args: [u32; 2],
+        data: &[u8],
+        room: usize,
+    ) -> Answer {
+        match function {
+            b"crea" => {
+                let h = self.handle();
+                if !self.links.create(h, args[0], args[1], data) {
+                    eprintln!(
+                        "[net] race link: gmlk/crea on {:#x}, not a connection",
+                        args[0]
+                    );
+                }
+                Answer::status(h)
+            }
+            b"stat" if self.links.is_link(args[0]) && room >= 0x150 => {
+                Answer::out(self.links.stat(args[0]))
+            }
+            b"send" => {
+                let (status, write) = self.links.send(args[0], data);
+                Answer {
+                    status,
+                    writes: write.into_iter().collect(),
+                    ..Answer::default()
+                }
+            }
+            b"recv" => Answer {
+                writes: self.links.arm(args[0], args[1]).into_iter().collect(),
+                ..Answer::default()
+            },
+            b"dest" => {
+                self.links.destroy(args[0]);
+                Answer::default()
+            }
+            _ => Answer::default(),
+        }
+    }
+
     /// `ping`: a request's payload comes back as its response a couple of polls later.
     fn ping(&mut self, function: &[u8; 4], args: [u32; 2], data: &[u8], room: usize) -> Answer {
         let handle = args[0];
@@ -471,7 +562,7 @@ impl Net {
                     if p.polls >= PING_POLLS && !p.payload.is_empty() {
                         let mut out = self.pings.remove(&handle).unwrap().payload;
                         out.truncate(room);
-                        return Answer { status: 0, out };
+                        return Answer::out(out);
                     }
                 }
             }

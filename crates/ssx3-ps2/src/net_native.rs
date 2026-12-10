@@ -10,6 +10,9 @@ use ssx3_net::Net;
 
 use crate::cpu::Cpu;
 
+/// The race link names its buffers by their uncached addresses.
+const PHYSICAL: u32 = 0x1fff_ffff;
+
 fn service() -> &'static Mutex<Option<Net>> {
     static S: OnceLock<Mutex<Option<Net>>> = OnceLock::new();
     S.get_or_init(|| {
@@ -41,9 +44,24 @@ pub fn rpc(
     if id == 0 {
         return Some([0; 3]);
     }
+    if id == ssx3_net::PUMP {
+        for (at, bytes) in net.pump() {
+            c.bus.write_bytes(at & PHYSICAL, &bytes);
+        }
+        return Some([0; 3]);
+    }
     let bytes = c.bus.read_bytes(data, size as usize);
     let answer = net.call(id, args, &bytes, out_size as usize);
     let n = answer.out.len().min(out_size as usize);
     c.bus.write_bytes(out, &answer.out[..n]);
+    for (at, bytes) in &answer.writes {
+        c.bus.write_bytes(at & PHYSICAL, bytes);
+    }
     Some([answer.status, n as u32, 0])
+}
+
+/// Has the game started the network interface? From then on a run keeps real time (the
+/// headless runner paces itself), since the lobby and the other player do.
+pub fn started() -> bool {
+    service().lock().unwrap().as_ref().is_some_and(Net::started)
 }

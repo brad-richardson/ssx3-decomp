@@ -139,6 +139,7 @@ pub fn run(plugins: Vec<Box<dyn ssx3_engine::ssx3_plugin::Plugin>>) {
         Some((a.parse().ok()?, b.parse().ok()?))
     });
     let mut bench_ms: Vec<f64> = Vec::new();
+    let mut online_pace: Option<(Instant, u64)> = None;
     for f in 1..=frames {
         let frame_start = std::time::Instant::now();
         if let (Some((from, _)), Some(g)) = (bench, &gfx) {
@@ -218,6 +219,18 @@ pub fn run(plugins: Vec<Box<dyn ssx3_engine::ssx3_plugin::Plugin>>) {
                 }
                 eprintln!("[bench] {}", ssx3_ps2::frame_sink::timing_report());
             }
+        }
+        // Online (`SSX3_ONLINE`), the run keeps real time from the frame the game starts the
+        // network: the lobby and the other player do, so a run at full speed would time out
+        // on them (or they on it).
+        if ssx3_ps2::net_native::started() {
+            let (t0, f0) = *online_pace.get_or_insert((Instant::now(), f));
+            let due = t0 + std::time::Duration::from_secs_f64((f - f0) as f64 / 59.94);
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+        } else {
+            online_pace = None;
         }
         // Test knob for host clock mode: a host this many ms slower per frame.
         if let Some(ms) = slow_ms {
