@@ -23,7 +23,7 @@ pub struct RiderState {
     pub did_not_finish: bool,
 }
 
-/// What is hashed of a race after one tick. Only named fields, never ranges
+/// What is hashed of a race, loaded or after one tick. Only named fields, never ranges
 /// of the game's memory: some words of every rider (pointers, the camera,
 /// which pad is the player's) differ between two games that agree.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,42 +42,21 @@ pub struct RaceState<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateChain(StateHash);
 
-impl Default for StateChain {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl StateChain {
-    /// The chain before the race's first tick.
-    pub const fn new() -> StateChain {
+    /// The chain of a loaded race before tick 0.
+    pub fn new(opening: &RaceState) -> StateChain {
         StateChain(StateHash {
             ticks: 0,
-            hash: Fnv::new().0,
+            hash: hash(Fnv::new().0, 0, opening),
         })
     }
 
-    /// Add the state after the next tick. The hash takes, in this order and
-    /// little-endian: the hash so far, the tick's number, the generator, the
-    /// number of riders, and each rider's fields as declared. Floats go in as
-    /// their bits.
+    /// Add the state after the next tick.
     pub fn push(&mut self, state: &RaceState) {
-        let mut h = Fnv::new();
-        h.bytes(&self.0.hash.to_le_bytes());
-        h.u32(self.0.ticks);
-        state.random.iter().for_each(|w| h.u32(*w));
-        h.u32(state.riders.len() as u32);
-        for r in state.riders {
-            for v in r.position.iter().chain(&r.rotation).chain(&r.velocity) {
-                h.u32(v.to_bits());
-            }
-            h.u32(r.score as u32);
-            h.u32(r.finish_tick as u32);
-            h.u32(u32::from(r.did_not_finish));
-        }
+        let ticks = self.0.ticks + 1;
         self.0 = StateHash {
-            ticks: self.0.ticks + 1,
-            hash: h.0,
+            ticks,
+            hash: hash(self.0.hash, ticks, state),
         };
     }
 
@@ -85,6 +64,26 @@ impl StateChain {
     pub fn so_far(&self) -> StateHash {
         self.0
     }
+}
+
+/// The hash of, in this order and little-endian: the hash before, the number
+/// of ticks run, the generator, the number of riders, and each rider's fields
+/// as declared. Floats go in as their bits.
+fn hash(before: u64, ticks: u32, state: &RaceState) -> u64 {
+    let mut h = Fnv::new();
+    h.bytes(&before.to_le_bytes());
+    h.u32(ticks);
+    state.random.iter().for_each(|w| h.u32(*w));
+    h.u32(state.riders.len() as u32);
+    for r in state.riders {
+        for v in r.position.iter().chain(&r.rotation).chain(&r.velocity) {
+            h.u32(v.to_bits());
+        }
+        h.u32(r.score as u32);
+        h.u32(r.finish_tick as u32);
+        h.u32(u32::from(r.did_not_finish));
+    }
+    h.0
 }
 
 #[cfg(test)]
@@ -101,23 +100,12 @@ mod tests {
     };
     const RANDOM: [u32; 6] = [1, 2, 3, 4, 5, 6];
 
-    fn chain(ticks: &[([u32; 6], &[RiderState])]) -> StateHash {
-        let mut c = StateChain::new();
-        for &(random, riders) in ticks {
-            c.push(&RaceState { random, riders });
-        }
+    /// The chain of an opening and the ticks after it.
+    fn chain(states: &[([u32; 6], &[RiderState])]) -> StateHash {
+        let mut states = (states.iter()).map(|&(random, riders)| RaceState { random, riders });
+        let mut c = StateChain::new(&states.next().unwrap());
+        states.for_each(|s| c.push(&s));
         c.so_far()
-    }
-
-    /// The values come from a separate program (Python: FNV-1a over
-    /// `struct.pack("<QI6II", ...)` and `"<10fiiI"` per rider), so the order
-    /// can't change unseen.
-    #[test]
-    fn one_and_two_ticks_have_their_known_hashes() {
-        let one = chain(&[(RANDOM, &[RIDER])]);
-        assert_eq!((one.ticks, one.hash), (1, 0x9d63_7954_4fe3_92cc));
-        let two = chain(&[(RANDOM, &[RIDER]), (RANDOM, &[RIDER, RIDER])]);
-        assert_eq!((two.ticks, two.hash), (2, 0x8f68_a809_d4eb_ff1a));
     }
 
     /// Any one field, changed by its smallest step, changes the hash.

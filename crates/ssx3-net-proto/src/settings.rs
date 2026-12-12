@@ -49,7 +49,8 @@ fn on(on: bool) -> String {
 
 /// Settings that choose the game's data or add code to it. Where a file is
 /// found differs between any two machines, so its path is not compared: what
-/// was loaded is, in [`Hello::data`](crate::Hello::data).
+/// was loaded is, in
+/// [`Identity::content`](crate::Identity::content).
 pub const GAME_DATA: &[&str] = &[
     "SSX3_ISO",
     "SSX3_PACK",
@@ -61,7 +62,7 @@ pub const GAME_DATA: &[&str] = &[
 ];
 
 /// The hash of every [`GUEST_AFFECTING`] setting's value in force, for
-/// [`Hello::settings`](crate::Hello::settings). `stored` gives a setting's
+/// [`Identity::settings`](crate::Identity::settings). `stored` gives a setting's
 /// text, as the game would read it.
 pub fn settings_hash(stored: impl Fn(&str) -> Option<String>) -> u64 {
     let mut h = Fnv::new();
@@ -77,7 +78,7 @@ pub fn settings_hash(stored: impl Fn(&str) -> Option<String>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Hello, Mismatch};
+    use crate::{Identity, Mismatch};
     use std::collections::BTreeSet;
 
     /// Settings two players may have different.
@@ -135,26 +136,15 @@ mod tests {
         "SSX3_PAD2",
     ];
 
-    fn hello(settings: u64) -> Hello {
-        Hello {
-            build: [0; 32],
-            data: [0; 32],
-            tick_rate: 60,
-            ticks_per_sample: 1,
-            players: 2,
-            course: 0,
-            mode: 0,
-            seed: 0,
-            settings,
-            fast_math: false,
-        }
-    }
-
-    /// The handshake between a game with default settings and one with only
-    /// `key` set.
+    /// What a game with default settings says to one with only `key` set.
     fn with_one_set(key: &str, value: &str) -> Result<(), Mismatch> {
+        let identity = |settings| Identity {
+            simulation: [0; 32],
+            content: [0; 32],
+            settings,
+        };
         let changed = settings_hash(|k| (k == key).then(|| value.to_string()));
-        hello(settings_hash(|_| None)).check(&hello(changed))
+        identity(settings_hash(|_| None)).check(&identity(changed))
     }
 
     #[test]
