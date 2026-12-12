@@ -112,6 +112,22 @@ fn what_is_outside_the_limits_is_not_written() {
         ..race.clone()
     };
     assert_eq!(from_a_player.encode(), Err(Error::Sender(0)));
+    // The lead that stands for none is none.
+    let frames = Frames {
+        first_tick: 0,
+        lead: Some(u32::MAX),
+        frames: vec![Frame {
+            samples: [Some(Sample::new(&[0]).unwrap()); MAX_PLAYERS as usize],
+            filled: 0,
+        }],
+    };
+    let from_the_relay = Packet {
+        sender: RELAY,
+        number: 0,
+        message: Message::Frames(frames),
+        ..from_a_player
+    };
+    assert_eq!(from_the_relay.encode(), Err(Error::Value("lead")));
     assert!(with(Message::Start(Start { at: 0 })).encode().is_ok());
     let unnumbered = with(Message::KeepAlive).encode();
     assert_eq!(unnumbered, Err(Error::Value("control number")));
@@ -200,6 +216,10 @@ fn a_track_keeps_what_it_is_not_told_to_forget() {
     assert_eq!(track.accept(0, &[one(9)], 1_000), Ok(false));
     track.forget(1_000);
     assert_eq!((track.next(), track.at(239)), (240, None));
+
+    let mut each = Track::default();
+    each.push(one(0)).unwrap();
+    assert_eq!(each.next(), 1);
 }
 
 #[test]
@@ -215,6 +235,13 @@ fn no_input_reaches_past_the_last_tick() {
     assert_eq!(track.push(one), Ok(()));
     assert_eq!(track.push(one), Err(Violation::TooFarAhead));
     assert_eq!(track.next(), last + 8);
+
+    // The last tick there is can be the end.
+    let mut track = Track::new(3).unwrap();
+    track.skip(MAX_TICK - 3);
+    assert_eq!(track.push(one), Ok(()));
+    assert_eq!(track.next(), MAX_TICK);
+    assert_eq!(track.push(one), Err(Violation::TooFarAhead));
 
     let without_ticks = Track::<Sample>::new(0).err();
     assert_eq!(without_ticks, Some(Error::Value("ticks per sample")));
@@ -256,15 +283,16 @@ fn a_packet_takes_the_samples_that_fit() {
     assert_eq!(packet(&all, 0), ([40; 2], [1167, 1168]));
     assert_eq!(packet(&all, 95), ([5; 2], [187, 188]));
     // 9 bytes are left after 40 of these, and 8 next to a slot.
-    for (pressed, counts, sizes) in [
-        (4, [41, 41], [1175, 1176]),
-        (5, [41, 40], [1176, 1168]),
-        (6, [40, 40], [1167, 1168]),
+    for (pressed, times, counts, sizes) in [
+        (4, 1, [41, 41], [1175, 1176]),
+        (4, 2, [42, 41], [1176, 1176]),
+        (5, 1, [41, 40], [1176, 1168]),
+        (6, 1, [40, 40], [1167, 1168]),
     ] {
         let mut last = [0; CHANNELS];
         last[..pressed].fill(1);
         let last = Sample::new(&last).unwrap();
-        let all = track(1, &[&hundred[..40], &[last]].concat());
+        let all = track(1, &[&hundred[..40], &vec![last; times]].concat());
         assert_eq!(packet(&all, 0), (counts, sizes));
     }
     // One that repeats is a single byte, also when the first is a large one.

@@ -1211,6 +1211,7 @@ fn a_report_has_to_fit_the_race() {
     use Outcome::*;
     let cases = [
         // ticks, outcomes, who is gone, forwarded, framed
+        (1, [Finished, DidNotFinish, Riding], None, true, true),
         (3, [Finished, DidNotFinish, Riding], None, true, true),
         (3, [Finished, Riding, Riding], None, false, false),
         (3, [Finished, Quit, Riding], None, false, false),
@@ -1541,6 +1542,146 @@ fn a_player_that_acknowledges_no_input_is_out() {
     assert_eq!(p.phase(), PlayerPhase::Closed(End::LinkLost));
 }
 
+/// A relay whose race of `players` starts at 2 s.
+fn racing_relay(players: u8) -> Relay {
+    let event = Event {
+        profile: Profile::Test,
+        ..event()
+    };
+    let personas: Vec<u64> = (0..players).map(|slot| 10 + u64::from(slot)).collect();
+    let mut r = Relay::new(RACE, event, &personas, ms(0)).unwrap();
+    for slot in 0..players {
+        let hello = packet(slot, 1, 0, Message::Hello(hello(slot)));
+        r.receive(slot, &hello, ms(0)).unwrap();
+    }
+    r.poll(ms(0));
+    let race = r.race().unwrap().digest(&RACE);
+    for slot in 0..players {
+        let ready = Message::Ready(Ready { race, opening: 7 });
+        r.receive(slot, &packet(slot, 2, 1, ready), ms(0)).unwrap();
+    }
+    r.poll(ms(0));
+    assert_eq!(r.phase(), RelayPhase::Racing);
+    r
+}
+
+/// `count` released samples from `first_tick` on.
+fn released(slot: u8, first_tick: u32, count: usize, need_tick: u32) -> Packet {
+    let samples = vec![pad(0); count];
+    let input = Message::Input(Input {
+        first_tick,
+        samples,
+    });
+    Packet {
+        need_tick,
+        ..packet(slot, 0, 2, input)
+    }
+}
+
+/// Of several others a player has what it has of all of them, and can't be
+/// behind on what one of them hasn't sent.
+#[test]
+fn the_other_that_is_furthest_behind_counts() {
+    let mut r = racing_relay(3);
+    r.receive(1, &released(1, 0, 2, 0), ms(0)).unwrap();
+    r.receive(2, &released(2, 0, 1, 0), ms(0)).unwrap();
+    r.poll(ms(0));
+    let has = |need_tick| Packet {
+        need_tick,
+        ..packet(0, 0, 2, Message::KeepAlive)
+    };
+    let too_much = r.receive(0, &has(6), ms(0));
+    assert_eq!(too_much, Err(Violation::Acknowledgement));
+    r.receive(0, &has(3), ms(0)).unwrap();
+
+    // Player 2 sends a sample a second: slow, and neither silent nor anyone
+    // else's fault.
+    let mut r = racing_relay(3);
+    let mut slow = 0;
+    for n in 0..200 {
+        let now = ms(2_000 + u64::from(n) * 25);
+        for slot in [0, 1] {
+            r.receive(slot, &released(slot, n * 3, 1, slow), now)
+                .unwrap();
+        }
+        if n % 40 == 0 {
+            r.receive(2, &released(2, slow, 1, n * 3), now).unwrap();
+        }
+        r.poll(now);
+        slow = n / 40 * 3 + 3;
+        assert_eq!(r.phase(), RelayPhase::Racing, "{now:?}");
+    }
+}
+
+/// The latest 64 ticks with hashes are compared, and none before.
+#[test]
+fn old_hashes_are_not_compared() {
+    let verdict = |last: u32| {
+        let mut r = racing_relay(2);
+        for second in 0..32 {
+            let now = ms(2_000 + u64::from(second) * 1_000);
+            for slot in 0..2 {
+                let more = released(slot, second * 120, 40, second * 120);
+                r.receive(slot, &more, now).unwrap();
+            }
+            r.poll(now);
+        }
+        let now = ms(33_000);
+        let mut say = |slot, number, message| {
+            let p = packet(slot, number, 2, message);
+            r.receive(slot, &p, now).unwrap();
+        };
+        // With the one in ready these are 64, or 65.
+        for ticks in (60..=last).step_by(60) {
+            say(0, 0, Message::StateHash(StateHash { ticks, hash: 9 }));
+        }
+        say(1, 0, Message::StateHash(StateHash { ticks: 0, hash: 8 }));
+        for slot in 0..2 {
+            let report = result(3_840, 9, &[Outcome::Finished; 2]);
+            say(slot, 3, Message::Result(report));
+        }
+        r.phase()
+    };
+    assert_eq!(verdict(3_780), RelayPhase::Closed(Verdict::Disputed));
+    assert_eq!(verdict(3_840), RelayPhase::Closed(Verdict::Agreed));
+}
+
+/// Input is sent again, and answered, after 25 ms.
+#[test]
+fn input_is_repeated_and_answered_in_time() {
+    let one_tick = Event {
+        profile: Profile::Test,
+        ticks_per_sample: 1,
+        ..event()
+    };
+    let (mut p, _) = player_in("racing", one_tick);
+    let has_it = Packet {
+        need_tick: 1,
+        ..packet(RELAY, 0, 2, Message::KeepAlive)
+    };
+    let nothing_sent = p.receive(&has_it, ms(0));
+    assert_eq!(nothing_sent, Err(Violation::Acknowledgement));
+    p.push(pad(0)).unwrap();
+    let sends = |p: &mut Player, now| {
+        let is_input = |p: &Packet| matches!(p.message, Message::Input(_));
+        p.poll(ms(now)).iter().any(is_input)
+    };
+    let sent = [0, 24, 25, 49, 50].map(|now| sends(&mut p, now));
+    assert_eq!(sent, [true, false, true, false, true]);
+    p.receive(&has_it, ms(51)).unwrap();
+    assert!(!sends(&mut p, 200));
+
+    // Player 0 has everything, so there is only its own input to answer.
+    let mut r = racing_relay(2);
+    r.receive(0, &released(0, 0, 1, 0), ms(50)).unwrap();
+    let mut answers = |now| {
+        let sent = r.poll(ms(now));
+        let to: Vec<_> = sent.iter().filter(|(to, _)| *to == 0).collect();
+        to.iter().any(|(_, p)| p.need_tick == 3)
+    };
+    assert_eq!([50, 74, 75].map(&mut answers), [false, false, true]);
+}
+
 /// Values that no packet can have don't get in through the API either.
 #[test]
 fn limits_hold_without_the_wire() {
@@ -1550,12 +1691,13 @@ fn limits_hold_without_the_wire() {
     let stranger = Player::new(place(0, &event()), hello(10), None, ms(0)).err();
     assert_eq!(stranger, Some(Error::Value("character")));
 
-    let (mut p, _) = player_in("joining", event());
-    let mut slow = race(event());
-    slow.event.ticks_per_sample = 0;
-    let got = p.receive(&packet(RELAY, 1, 1, Message::Race(slow)), ms(0));
-    let why = Error::Value("ticks per sample");
-    assert_eq!(got, Err(Violation::Limits(why)));
+    for (tick_rate, ticks_per_sample, why) in [(120, 0, "ticks per sample"), (0, 3, "tick rate")] {
+        let (mut p, _) = player_in("joining", event());
+        let mut slow = race(event());
+        (slow.event.tick_rate, slow.event.ticks_per_sample) = (tick_rate, ticks_per_sample);
+        let got = p.receive(&packet(RELAY, 1, 1, Message::Race(slow)), ms(0));
+        assert_eq!(got, Err(Violation::Limits(Error::Value(why))));
+    }
 
     // A finish without its tick can't be sent, so it isn't taken.
     let (mut p, _) = player_in("racing", event());
@@ -1567,6 +1709,8 @@ fn limits_hold_without_the_wire() {
     p.receive(&packet(RELAY, 0, 0, Message::PeerInput(others)), ms(0))
         .unwrap();
     (0..3).for_each(|_| assert!(p.next_inputs().is_some()));
+    let one_too_many = result(3, 0, &[Outcome::Finished; 3]);
+    assert_eq!(p.finish(one_too_many, ms(0)), Err(Violation::Report));
     let mut report = result(3, 0, &[Outcome::Finished; 2]);
     report.standings[0].finish_tick = 0;
     let why = Error::Value("finish tick");
