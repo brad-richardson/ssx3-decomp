@@ -1,0 +1,8 @@
+[package]
+name = "ssx3-net-proto"
+description = "The online race protocol: the packets two games and a relay exchange, their limits, the hash of the settings that must match and the hash of the race state. Encoding only, no sockets."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
