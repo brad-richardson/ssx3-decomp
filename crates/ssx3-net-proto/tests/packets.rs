@@ -142,13 +142,14 @@ fn the_protocols_numbers() {
         ],
         [15_000, 60_000, 2_000, 10_000]
     );
-    assert_eq!([ms(SILENCE_LIMIT), ms(INPUT_AHEAD)], [2_000, 1_000]);
+    let input = [ms(SILENCE_LIMIT), ms(INPUT_AHEAD), ms(WINDOW)];
+    assert_eq!(input, [2_000, 1_000, 4_000]);
 }
 
 #[test]
 fn input_is_taken_by_the_rules() {
     let file = json::file(include_str!("fixtures/input.json"));
-    let mut track = Track::new(int(&file["ticks_per_sample"]));
+    let mut track = Track::new(int(&file["ticks_per_sample"])).unwrap();
     let limit = int(&file["limit"]);
     for step in list(&file["steps"]) {
         let got = track.accept(int(&step["first_tick"]), &samples(&step["samples"]), limit);
@@ -160,14 +161,31 @@ fn input_is_taken_by_the_rules() {
         assert_eq!(got, step["result"], "{}", step["why"]);
         assert_eq!(track.next(), int::<u32>(&step["next"]), "{}", step["why"]);
     }
+    let mut track = Track::new(int(&file["ticks_per_sample"])).unwrap();
+    for step in list(&file["settled"]) {
+        if let Some(tick) = step["forget"].as_u64() {
+            track.forget(tick as u32);
+        } else if let Some(tick) = step["skip"].as_u64() {
+            track.skip(tick as u32);
+        } else {
+            let got = track.accept(int(&step["first_tick"]), &samples(&step["samples"]), limit);
+            let got = match got {
+                Ok(true) => "new".to_string(),
+                Ok(false) => "nothing".to_string(),
+                Err(e) => name(e),
+            };
+            assert_eq!(got, step["result"], "{}", step["why"]);
+        }
+        assert_eq!(track.next(), int::<u32>(&step["next"]), "{}", step["why"]);
+    }
 }
 
 /// Two seconds at 120 Hz, four times the game's own ring, can be sent again.
 #[test]
 fn a_track_keeps_what_it_is_not_told_to_forget() {
     let one = |n: u8| Sample::new(&[n]).unwrap();
-    let mut track = Track::new(3);
-    (0..80).for_each(|n| track.push(one(n)));
+    let mut track = Track::new(3).unwrap();
+    (0..80).for_each(|n| track.push(one(n)).unwrap());
     assert_eq!(track.next(), 240);
     track.forget(8);
     let (first, kept) = track.from(0);
@@ -187,65 +205,85 @@ fn a_track_keeps_what_it_is_not_told_to_forget() {
 #[test]
 fn no_input_reaches_past_the_last_tick() {
     let one = Sample::new(&[0]).unwrap();
-    let mut track = Track::new(8);
+    let mut track = Track::new(8).unwrap();
     let last = MAX_TICK - 15;
     assert_eq!(track.accept(last, &[one], u32::MAX), Ok(false), "a gap");
     let past = track.accept(last, &[one; 2], u32::MAX);
     assert_eq!(past, Err(Violation::TooFarAhead));
+    // Its own neither: from here one more fits.
+    track.skip(last);
+    assert_eq!(track.push(one), Ok(()));
+    assert_eq!(track.push(one), Err(Violation::TooFarAhead));
+    assert_eq!(track.next(), last + 8);
+
+    let without_ticks = Track::<Sample>::new(0).err();
+    assert_eq!(without_ticks, Some(Error::Value("ticks per sample")));
+    assert!(Track::<Sample>::new(9).is_err());
 }
 
-/// The oldest samples go first, and only as many as a packet holds.
+/// The oldest samples go first, and as many as fit to the byte.
 #[test]
 fn a_packet_takes_the_samples_that_fit() {
-    let dense = |n: u8| Sample::new(&[n + 1; CHANNELS]).unwrap();
-    let packet = |track: &Track<Sample>, tick| {
-        let input = Input::of(track, tick);
-        let peer = Message::PeerInput(PeerInput { slot: 0, input });
-        let bytes = Packet {
-            race: [0; 16],
-            sender: RELAY,
-            number: 0,
-            received: 0,
-            need_tick: 0,
-            sent: 0,
-            echo: None,
-            message: peer.clone(),
-        }
-        .encode();
-        let Message::PeerInput(p) = peer else {
-            panic!()
-        };
-        (
-            p.input.first_tick,
-            p.input.samples.len(),
-            bytes.unwrap().len(),
-        )
+    let track = |ticks, all: &[Sample]| {
+        let mut track = Track::new(ticks).unwrap();
+        all.iter().for_each(|s| track.push(*s).unwrap());
+        track
     };
-    let mut track = Track::new(1);
-    (0..100).for_each(|n| track.push(dense(n)));
-    assert_eq!(packet(&track, 0), (0, 40, 1168));
-    assert_eq!(packet(&track, 95), (95, 5, 188));
-    // To the byte: 8 are left after 40 of these, and one of 9 stays out.
-    for (pressed, count, size) in [(4, 41, 1176), (5, 40, 1168)] {
-        let mut track = Track::new(1);
-        (0..40).for_each(|n| track.push(dense(n)));
+    let packet = |track: &Track<Sample>, tick| {
+        let size = |sender, message| {
+            let packet = Packet {
+                race: [0; 16],
+                sender,
+                number: 0,
+                received: 0,
+                need_tick: 0,
+                sent: 0,
+                echo: None,
+                message,
+            };
+            packet.encode().unwrap().len()
+        };
+        let own = Input::of(track, tick);
+        let PeerInput { input, .. } = PeerInput::of(0, track, tick);
+        assert_eq!(own.first_tick, input.first_tick);
+        let counts = [own.samples.len(), input.samples.len()];
+        let peer = Message::PeerInput(PeerInput { slot: 0, input });
+        (counts, [size(0, Message::Input(own)), size(RELAY, peer)])
+    };
+    let dense = |n: u8| Sample::new(&[n + 1; CHANNELS]).unwrap();
+    let hundred: Vec<Sample> = (0..100).map(dense).collect();
+    let all = track(1, &hundred);
+    assert_eq!(packet(&all, 0), ([40; 2], [1167, 1168]));
+    assert_eq!(packet(&all, 95), ([5; 2], [187, 188]));
+    // 9 bytes are left after 40 of these, and 8 next to a slot.
+    for (pressed, counts, sizes) in [
+        (4, [41, 41], [1175, 1176]),
+        (5, [41, 40], [1176, 1168]),
+        (6, [40, 40], [1167, 1168]),
+    ] {
         let mut last = [0; CHANNELS];
         last[..pressed].fill(1);
-        track.push(Sample::new(&last).unwrap());
-        assert_eq!(packet(&track, 0), (0, count, size));
+        let last = Sample::new(&last).unwrap();
+        let all = track(1, &[&hundred[..40], &[last]].concat());
+        assert_eq!(packet(&all, 0), (counts, sizes));
     }
-    let mut track = Track::new(3);
-    (0..100).for_each(|_| track.push(Sample::new(&[0]).unwrap()));
-    assert_eq!(packet(&track, 30), (30, 64, 115));
+    // One that repeats is a single byte, also when the first is a large one.
+    assert_eq!(
+        packet(&track(3, &[dense(0); 100]), 0),
+        ([64; 2], [138, 139])
+    );
+    let off = Sample::new(&[0]).unwrap();
+    assert_eq!(packet(&track(3, &[off; 100]), 30), ([64; 2], [114, 115]));
 }
 
 #[test]
 fn the_hashes_are_the_specified_ones() {
     let file = json::file(include_str!("fixtures/hashes.json"));
-    let Message::Race(race) = Packet::decode(&hex_of(&packets(), "race")).unwrap().message else {
-        panic!()
-    };
     for case in list(&file["races"]) {
+        let datagram = hex_of(&packets(), text(&case["packet"]));
+        let Message::Race(race) = Packet::decode(&datagram).unwrap().message else {
+            panic!()
+        };
         assert_eq!(race.digest(&array(&case["race"])), wide(&case["digest"]));
     }
     let block = std::array::from_fn(|i| (i % 251) as u8);
@@ -263,7 +301,7 @@ fn the_hashes_are_the_specified_ones() {
         did_not_finish: r["did_not_finish"].as_bool().unwrap(),
     };
     let mut chain: Option<StateChain> = None;
-    for case in list(&file["states"]) {
+    for case in list(&file["states"]).iter().chain(list(&file["zeros"])) {
         let random: Vec<u32> = list(&case["random"]).iter().map(int).collect();
         let riders: Vec<RiderState> = list(&case["riders"]).iter().map(rider).collect();
         let state = RaceState {
@@ -271,8 +309,8 @@ fn the_hashes_are_the_specified_ones() {
             riders: &riders,
         };
         match &mut chain {
-            None => chain = Some(StateChain::new(&state)),
-            Some(chain) => chain.push(&state),
+            Some(chain) if case["ticks"] != 0 => chain.push(&state),
+            _ => chain = Some(StateChain::new(&state)),
         }
         let want = StateHash {
             ticks: int(&case["ticks"]),
@@ -282,23 +320,94 @@ fn the_hashes_are_the_specified_ones() {
     }
 }
 
+/// The fixtures are the ones of one revision of the specification.
 #[test]
-fn a_server_is_what_its_first_reply_says() {
+fn the_fixtures_are_the_ones_of_the_manifest() {
+    let manifest = json::file(include_str!("fixtures/manifest.json"));
+    let fnv = |bytes: &[u8]| {
+        let step = |h: u64, b: &u8| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, step)
+    };
+    let here = [
+        ("hashes.json", include_str!("fixtures/hashes.json")),
+        ("input.json", include_str!("fixtures/input.json")),
+        ("lobby.json", include_str!("fixtures/lobby.json")),
+        ("packets.json", include_str!("fixtures/packets.json")),
+        ("sessions.json", include_str!("fixtures/sessions.json")),
+        ("times.json", include_str!("fixtures/times.json")),
+    ];
+    let files = manifest["files"].as_object().unwrap();
+    for (name, text) in here {
+        assert_eq!(wide(&files[name]), fnv(text.as_bytes()), "{name}");
+    }
+    // And the document itself, which is not copied here.
+    assert_eq!(files.len(), here.len() + 1);
+    let whole: String = (files.iter())
+        .map(|(name, hash)| format!("{name} {}\n", text(hash)))
+        .collect();
+    assert_eq!(wide(&manifest["revision"]), fnv(whole.as_bytes()));
+}
+
+fn fields(case: &Value) -> Fields<'_> {
+    Fields {
+        versions: case[VERSIONS_KEY].as_str(),
+        capabilities: case[CAPABILITIES_KEY].as_str(),
+    }
+}
+
+/// Run `f` with what a side of the fixtures can do.
+fn with_build<T>(v: &Value, f: impl FnOnce(&Build) -> T) -> T {
+    let versions: Vec<u16> = list(&v["versions"]).iter().map(int).collect();
+    let named = |d| json::named(d, &[Delivery::Forwarded, Delivery::Framed]);
+    let deliveries: Vec<Delivery> = list(&v["deliveries"]).iter().map(named).collect();
+    f(&Build {
+        versions: &versions,
+        deliveries: &deliveries,
+    })
+}
+
+fn terms(v: &Value) -> Terms {
+    with_build(v, |build| Terms {
+        version: build.versions[0],
+        deliveries: build.deliveries.to_vec(),
+    })
+}
+
+/// The answer is what an admitting server reads back.
+fn told(terms: &Terms) -> String {
+    let (version, words) = terms.answer();
+    format!("{version}:{words}")
+}
+
+#[test]
+fn the_lobby_settles_the_version_and_the_delivery() {
     let file = json::file(include_str!("fixtures/lobby.json"));
-    for case in list(&file["cases"]) {
-        let offer = Offer {
-            versions: case[VERSIONS_KEY].as_str(),
-            capabilities: case[CAPABILITIES_KEY].as_str(),
-        };
-        let got = match choose(offer, case["known"].as_bool().unwrap()) {
+    for case in list(&file["offers"]) {
+        let known = case["known"].as_bool().unwrap();
+        let got = match with_build(&case["build"], |b| choose(fields(case), known, b)) {
             Ok(Server::Stock) => "stock".to_string(),
-            Ok(Server::Race(how)) => {
-                let words: Vec<String> = how.iter().map(name).collect();
-                format!("race:{}", words.join(","))
-            }
+            Ok(Server::Race(terms)) => told(&terms),
             Err(e) => name(e),
         };
-        assert_eq!(got, text(&case["result"]), "{}", case["why"]);
+        assert_eq!(got, case["result"], "{}", case["why"]);
+    }
+    for case in list(&file["answers"]) {
+        let got = match with_build(&case["build"], |b| admit(fields(case), b)) {
+            Ok(None) => "stock".to_string(),
+            Ok(Some(terms)) => told(&terms),
+            Err(e) => name(e),
+        };
+        assert_eq!(got, case["result"], "{}", case["why"]);
+    }
+    for case in list(&file["pairs"]) {
+        let got = pair(&terms(&case["a"]), &terms(&case["b"]));
+        let got = got.map_or("none".into(), |(v, d)| format!("{v}:{}", name(d)));
+        assert_eq!(got, case["result"], "{}", case["why"]);
+    }
+    for case in list(&file["selections"]) {
+        let got = terms(&case["build"]).selected(fields(case));
+        let got = got.map_or_else(name, name);
+        assert_eq!(got, case["result"], "{}", case["why"]);
     }
 }
 

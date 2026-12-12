@@ -8,9 +8,11 @@ use crate::{MAX_PLAYERS, PLAYER_DATA_BYTES};
 /// The tick rates the game runs at (`SSX3_TICK_HZ`).
 const TICK_RATES: std::ops::RangeInclusive<u16> = 30..=480;
 /// The pad is read at least 60 times a second even at 480 Hz.
-const MAX_TICKS_PER_SAMPLE: u8 = 8;
+pub(crate) const MAX_TICKS_PER_SAMPLE: u8 = 8;
 /// The characters a player can choose from.
 const CHARACTERS: u8 = 10;
+/// The [presets](Loadout::Preset) there are.
+const PRESETS: u16 = 1;
 /// The bits the game has rules for in its rules word (0x5308d0).
 const RULES: u16 = 0x3ff;
 /// The rules an online player can choose: no icon multiplier, no icon points
@@ -52,7 +54,8 @@ pub struct Pick {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Loadout {
     /// One both games can build by themselves. 0 is the character as a new
-    /// game has it; the others are not numbered yet.
+    /// game has it. The others are not numbered yet, and only a
+    /// [`Profile::Test`] race takes them.
     Preset(u16),
     /// The game's own block, sent as [`PlayerData`](crate::PlayerData), by
     /// its hash ([`Loadout::of_block`]). Nothing checks what is in it, so
@@ -162,6 +165,20 @@ pub struct Race {
     pub humans: Vec<Human>,
 }
 
+/// What the lobby told a player about the race it is to join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Assignment {
+    /// The race's identifier.
+    pub race: [u8; 16],
+    pub slot: u8,
+    /// The player's own number at the lobby.
+    pub persona: u64,
+    pub profile: Profile,
+    pub ranked: bool,
+    /// What was settled with the server ([`crate::Terms::selected`]).
+    pub delivery: Delivery,
+}
+
 /// Why a race can't be played, which the player is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -178,6 +195,9 @@ pub enum Mismatch {
     PlayerData = 6,
     /// The loaded races are not the same.
     Opening = 7,
+    /// Not the slot, the profile or the delivery that the lobby gave the
+    /// player, or not a ranked race when it has to be one.
+    Assignment = 8,
 }
 
 /// The one of `all` whose number is `v`.
@@ -195,7 +215,7 @@ impl Mismatch {
     pub(crate) fn from_number(v: u8) -> Result<Mismatch, Error> {
         use Mismatch::*;
         let all = [
-            Simulation, Content, Settings, Pick, Event, PlayerData, Opening,
+            Simulation, Content, Settings, Pick, Event, PlayerData, Opening, Assignment,
         ];
         choice(v, &all, |m| m as u8, "mismatch")
     }
@@ -377,12 +397,26 @@ impl Race {
         self.humans.len() + self.event.cpus.len()
     }
 
-    /// Whether the player in `slot` who sent `hello` can play this race.
-    pub fn accept(&self, slot: u8, hello: &Hello) -> Result<(), Mismatch> {
+    /// Every rider's character, by slot.
+    pub fn characters(&self) -> Vec<u8> {
+        let humans = self.humans.iter().map(|h| h.pick.character);
+        humans.chain(self.event.cpus.iter().copied()).collect()
+    }
+
+    /// Whether the player with this place from the lobby, who sent `hello`,
+    /// can play this race.
+    pub fn accept(&self, place: &Assignment, hello: &Hello) -> Result<(), Mismatch> {
         hello.identity.check(&self.identity)?;
-        match self.humans.get(usize::from(slot)) {
-            Some(human) if human.pick == hello.pick => Ok(()),
-            _ => Err(Mismatch::Pick),
+        let event = &self.event;
+        let given = (place.profile, place.ranked, place.delivery);
+        let human = self.humans.get(usize::from(place.slot));
+        match human.filter(|h| h.persona == place.persona) {
+            Some(_) if given != (event.profile, event.ranked, event.delivery) => {
+                Err(Mismatch::Assignment)
+            }
+            None => Err(Mismatch::Assignment),
+            Some(human) if human.pick != hello.pick => Err(Mismatch::Pick),
+            Some(_) => Ok(()),
         }
     }
 
@@ -405,7 +439,8 @@ impl Race {
         for human in &self.humans {
             human.pick.check()?;
             if self.event.profile == Profile::Play {
-                limit(matches!(human.pick.loadout, Loadout::Preset(_)), "loadout")?;
+                let known = matches!(human.pick.loadout, Loadout::Preset(n) if n < PRESETS);
+                limit(known, "loadout")?;
             }
         }
         Ok(())

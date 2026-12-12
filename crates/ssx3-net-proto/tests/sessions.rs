@@ -65,40 +65,85 @@ fn control<'a>(packets: impl IntoIterator<Item = &'a Packet>) -> Value {
     json!(found.first())
 }
 
+/// What a script says is sent at a step, where it says it to the byte.
+fn assert_sent(step: &Value, sent: &[(Option<u8>, Packet)], what: &str) {
+    let Some(out) = step["out"].as_array() else {
+        return;
+    };
+    let want: Vec<(Option<u8>, Packet)> = out
+        .iter()
+        .map(|p| {
+            let packet = Packet::decode(&bytes(&p["hex"])).unwrap();
+            (p["to"].as_u64().map(|to| to as u8), packet)
+        })
+        .collect();
+    assert_eq!(sent, want, "{what}");
+}
+
+fn act(player: &mut Player, act: &Value, now: Duration) -> Result<(), Violation> {
+    match text(&act["action"]) {
+        "nothing" => Ok(()),
+        "loaded" => {
+            let characters: Vec<u8> = list(&act["characters"]).iter().map(int).collect();
+            player.loaded(&characters, wide(&act["opening"]), now)
+        }
+        "refuse" => {
+            player.refuse(json::named(&act["why"], &[Mismatch::Event]), now);
+            Ok(())
+        }
+        "quit" => {
+            player.quit(now);
+            Ok(())
+        }
+        "push" => {
+            let mut samples = json::samples(&act["samples"]).into_iter();
+            samples.try_for_each(|sample| player.push(sample))
+        }
+        "run" => {
+            // These ticks, and then there is nothing to run the next one with.
+            let want: Vec<Inputs> = list(&act["inputs"]).iter().map(json::inputs).collect();
+            let got: Vec<Inputs> = std::iter::from_fn(|| player.next_inputs()).collect();
+            assert_eq!(got, want);
+            Ok(())
+        }
+        "start" => {
+            let start = Duration::from_micros(int(&act["start"]));
+            assert_eq!(player.start(), Some(start));
+            Ok(())
+        }
+        "sampled" => {
+            assert_eq!(player.sampled(), int::<u32>(&act["tick"]));
+            Ok(())
+        }
+        "lead" => {
+            assert_eq!(json!(player.lead()), act["lead"]);
+            Ok(())
+        }
+        "finish" => player.finish(report(&act["report"]), now),
+        other => panic!("{other}"),
+    }
+}
+
 fn play_player(script: &Value) {
-    let (race, slot) = (array(&script["race"]), int(&script["slot"]));
+    let place = json::read_assignment(array(&script["race"]), &script["place"]);
     let hello = json::read_hello(&script["hello"]);
-    let mut player = Player::new(race, slot, hello, None, ms(0));
+    let mut player = Player::new(place, hello, None, ms(0)).unwrap();
     for step in list(&script["steps"]) {
         let now = ms(int(&step["at"]));
-        let act = &step["do"];
+        let what = format!("{} at {now:?}", script["name"]);
         let got = match step["receive"]["hex"].as_str() {
             Some(_) => {
                 let p = Packet::decode(&bytes(&step["receive"]["hex"])).unwrap();
                 player.receive(&p, now)
             }
-            None => match text(&act["action"]) {
-                "nothing" => Ok(()),
-                "loaded" => {
-                    player.loaded(wide(&act["opening"]), now);
-                    Ok(())
-                }
-                "refuse" => {
-                    player.refuse(json::named(&act["why"], &[Mismatch::Event]), now);
-                    Ok(())
-                }
-                "quit" => {
-                    player.quit(now);
-                    Ok(())
-                }
-                "finish" => player.finish(report(&act["report"]), now),
-                other => panic!("{other}"),
-            },
+            None => act(&mut player, &step["do"], now),
         };
         let sent = player.poll(now);
         let got = json!([outcome(got), player_phase(&player), control(&sent)]);
         let want = json!([step["result"], step["phase"], step["sending"]]);
-        assert_eq!(got, want, "{} at {now:?}", script["name"]);
+        assert_eq!(got, want, "{what}");
+        let sent: Vec<_> = sent.into_iter().map(|p| (None, p)).collect();
+        assert_sent(step, &sent, &what);
     }
 }
 
@@ -108,6 +153,7 @@ fn play_relay(script: &Value) {
     let mut relay = Relay::new(array(&script["race"]), event, &personas, ms(0)).unwrap();
     for step in list(&script["steps"]) {
         let now = ms(int(&step["at"]));
+        let what = format!("{} at {now:?}", script["name"]);
         let got = match step["receive"]["hex"].as_str() {
             Some(_) => {
                 let p = Packet::decode(&bytes(&step["receive"]["hex"])).unwrap();
@@ -119,7 +165,9 @@ fn play_relay(script: &Value) {
         let to = |slot: u8| control(sent.iter().filter(|(s, _)| *s == slot).map(|(_, p)| p));
         let got = json!([outcome(got), relay_phase(&relay), [to(0), to(1)]]);
         let want = json!([step["result"], step["phase"], step["sending"]]);
-        assert_eq!(got, want, "{} at {now:?}", script["name"]);
+        assert_eq!(got, want, "{what}");
+        let sent: Vec<_> = sent.into_iter().map(|(to, p)| (Some(to), p)).collect();
+        assert_sent(step, &sent, &what);
     }
 }
 
@@ -185,6 +233,32 @@ fn race(event: Event) -> Race {
     }
 }
 
+/// Where the lobby put the player in `slot` of `event`'s race.
+fn place(slot: u8, event: &Event) -> Assignment {
+    Assignment {
+        race: RACE,
+        slot,
+        persona: 10 + u64::from(slot),
+        profile: event.profile,
+        ranked: event.ranked,
+        delivery: event.delivery,
+    }
+}
+
+fn player(slot: u8, event: &Event) -> Player {
+    Player::new(place(slot, event), hello(slot), None, ms(0)).unwrap()
+}
+
+/// One sample for each player there is.
+fn frame(samples: &[Sample], filled: u8) -> Frame {
+    let mut all = Inputs::default();
+    (all.iter_mut().zip(samples)).for_each(|(to, sample)| *to = Some(*sample));
+    Frame {
+        samples: all,
+        filled,
+    }
+}
+
 fn pad(n: u32) -> Sample {
     let mut values = [0; 10];
     values[..4].copy_from_slice(&n.to_le_bytes());
@@ -230,8 +304,6 @@ fn input(samples: &[Sample]) -> Input {
 
 /// One message of each kind the relay sends, as it would be right.
 fn from_the_relay() -> Vec<Message> {
-    let mut samples = [None; MAX_PLAYERS as usize];
-    samples[..2].fill(Some(pad(0)));
     vec![
         Message::Race(race(event())),
         Message::PlayerData(PlayerData::split(1, &[0; PLAYER_DATA_BYTES]).remove(0)),
@@ -242,8 +314,8 @@ fn from_the_relay() -> Vec<Message> {
         }),
         Message::Frames(Frames {
             first_tick: 0,
-            lead: 0,
-            frames: vec![Frame { samples, filled: 0 }],
+            lead: None,
+            frames: vec![frame(&[pad(0); 2], 0)],
         }),
         Message::KeepAlive,
         Message::Dropped(Dropped {
@@ -258,7 +330,7 @@ fn from_the_relay() -> Vec<Message> {
 /// A player taken to a phase, and the number of the relay's next control
 /// message.
 fn player_in(phase: &str, event: Event) -> (Player, u8) {
-    let mut p = Player::new(RACE, 0, hello(0), None, ms(0));
+    let mut p = player(0, &event);
     let get = |p: &mut Player, number, message| {
         p.poll(ms(0));
         p.receive(&packet(RELAY, number, 1, message), ms(0))
@@ -268,6 +340,7 @@ fn player_in(phase: &str, event: Event) -> (Player, u8) {
         p.poll(ms(0));
         return (p, 1);
     }
+    let characters = race(event.clone()).characters();
     get(&mut p, 1, Message::Race(race(event)));
     match phase {
         "loading" => return (p, 2),
@@ -275,7 +348,7 @@ fn player_in(phase: &str, event: Event) -> (Player, u8) {
             p.quit(ms(0));
             return (p, 2);
         }
-        _ => p.loaded(0, ms(0)),
+        _ => p.loaded(&characters, 7, ms(0)).unwrap(),
     }
     if phase == "ready" {
         return (p, 2);
@@ -284,15 +357,24 @@ fn player_in(phase: &str, event: Event) -> (Player, u8) {
     if phase == "racing" {
         return (p, 3);
     }
-    let quit = Dropped {
-        slot: 1,
-        tick: 0,
-        reason: Departure::Quit,
-    };
-    get(&mut p, 3, Message::Dropped(quit));
-    p.finish(result(0, 0, &[Outcome::Riding, Outcome::Quit]), ms(0))
+    let others = input(&[pad(0)]);
+    get(
+        &mut p,
+        0,
+        Message::PeerInput(PeerInput {
+            slot: 1,
+            input: others,
+        }),
+    );
+    p.push(pad(0)).unwrap();
+    (0..3).for_each(|_| assert!(p.next_inputs().is_some()));
+    p.finish(result(3, 0, &[Outcome::Finished; 2]), ms(0))
         .unwrap();
-    (p, 4)
+    if phase == "closed:agreed" {
+        get(&mut p, 3, Message::Closed(Verdict::Agreed));
+        return (p, 4);
+    }
+    (p, 3)
 }
 
 /// Every message of the relay in every state of a player: the state after
@@ -308,7 +390,8 @@ fn a_player_takes_what_its_state_allows() {
         ),
         (
             "loading",
-            ["-", "loading", "-", "-", "-", "loading", "-", end],
+            // The other player's pick is a preset.
+            ["-", "-", "-", "-", "-", "loading", "-", end],
         ),
         (
             "ready",
@@ -318,7 +401,7 @@ fn a_player_takes_what_its_state_allows() {
             "racing",
             ["-", "-", "-", "racing", "-", "racing", "racing", end],
         ),
-        // The other player is out already.
+        // The other player can't go before input of it that was run here.
         (
             "reporting",
             ["-", "-", "-", "reporting", "-", "reporting", "-", end],
@@ -329,6 +412,7 @@ fn a_player_takes_what_its_state_allows() {
                 "leaving", "leaving", "leaving", "leaving", "leaving", "leaving", "leaving", end,
             ],
         ),
+        (end, [end; 8]),
     ];
     for (from, row) in table {
         for (message, want) in from_the_relay().into_iter().zip(row) {
@@ -386,8 +470,10 @@ fn relay_in(phase: &str) -> (Relay, u8) {
         opening: 7,
     });
     let get = |r: &mut Relay, slot, number, message| {
-        r.receive(slot, &packet(slot, number, 0, message), ms(0))
+        let received = u8::from(r.race().is_some());
+        r.receive(slot, &packet(slot, number, received, message), ms(0))
             .unwrap();
+        r.poll(ms(0));
     };
     get(&mut r, 1, 1, Message::Hello(hello(1)));
     if phase == "joining" {
@@ -401,12 +487,11 @@ fn relay_in(phase: &str) -> (Relay, u8) {
     get(&mut r, 0, 2, ready);
     get(&mut r, 0, 0, Message::Input(input(&[pad(0)])));
     get(&mut r, 1, 0, Message::Input(input(&[pad(0)])));
+    let report = Message::Result(result(3, 7, &[Outcome::Finished; 2]));
     if phase != "racing" {
-        let report = Message::Result(result(3, 7, &[Outcome::Finished; 2]));
-        get(&mut r, 1, 3, report);
+        get(&mut r, 1, 3, report.clone());
     }
     if phase == "closed:agreed" {
-        let report = Message::Result(result(3, 7, &[Outcome::Finished; 2]));
         get(&mut r, 0, 3, report);
         return (r, 4);
     }
@@ -463,7 +548,8 @@ fn the_relay_takes_what_its_state_allows() {
             let (mut r, next) = relay_in(from);
             assert_eq!(relay_phase(&r), from);
             let number = if message.is_control() { next } else { 0 };
-            let got = r.receive(0, &packet(0, number, 0, message.clone()), ms(0));
+            let received = u8::from(from != "joining");
+            let got = r.receive(0, &packet(0, number, received, message.clone()), ms(0));
             let what = format!("{from}: {message:?}");
             assert_eq!(got.is_err(), want == "-", "{what}: {got:?}");
             let after = if want == "-" { from } else { want };
@@ -487,7 +573,7 @@ impl Dice {
 }
 
 /// What the network does, from how long after the links opened.
-type Cut = fn(Duration, Way) -> bool;
+type Cut = fn(Duration, Way, &Packet) -> bool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Way {
@@ -514,7 +600,7 @@ impl Network {
             *packets += 1;
             *total += bytes.len() as u64 + 28;
         }
-        if (self.cut)(now, way) || self.dice.below(100) < self.loss {
+        if (self.cut)(now, way, p) || self.dice.below(100) < self.loss {
             return;
         }
         let copies = 1 + u64::from(self.loss > 0 && self.dice.below(20) == 0);
@@ -554,15 +640,15 @@ struct Game {
 }
 
 impl Game {
-    fn new(slot: u8, idle: bool) -> Game {
-        let player = Player::new(RACE, slot, hello(slot), None, ms(0));
+    fn new(slot: u8, event: &Event, idle: bool) -> Game {
+        let player = player(slot, event);
         Game {
             player,
             ahead: 12,
             read: 0,
             idle,
             inputs: Vec::new(),
-            hash: 0,
+            hash: 7,
             stalled: 0,
         }
     }
@@ -570,7 +656,8 @@ impl Game {
     /// Run what is due at `now` of a race that is `length` ticks long.
     fn run(&mut self, slot: u8, now: Duration, length: u32) {
         if self.player.phase() == PlayerPhase::Loading && now >= ms(300) {
-            self.player.loaded(7, now);
+            let characters = self.player.race().unwrap().characters();
+            self.player.loaded(&characters, 7, now).unwrap();
         }
         if self.player.phase() != PlayerPhase::Racing {
             return;
@@ -603,7 +690,7 @@ impl Game {
             let ticks = self.player.tick();
             if ticks.is_multiple_of(HASH_EVERY) {
                 let hash = self.hash;
-                self.player.hash(StateHash { ticks, hash });
+                self.player.hash(StateHash { ticks, hash }).unwrap();
             }
         }
         let ticks = self.player.tick();
@@ -622,6 +709,8 @@ impl Game {
         self.player
             .finish(result(ticks, self.hash, &outcomes), now)
             .unwrap();
+        // Back to the menu, with the last packets still on their way.
+        self.player.quit(now);
     }
 }
 
@@ -654,7 +743,7 @@ fn trial(seed: u64, loss: u64, length: u32) -> Trial {
         seed,
         loss,
         length,
-        cut: |_, _| false,
+        cut: |_, _, _| false,
         quits: vec![],
         players: 2,
         event: event(),
@@ -674,12 +763,13 @@ fn play(trial: Trial) -> Ended {
     };
     let mut relay = Relay::new(
         RACE,
-        trial.event,
+        trial.event.clone(),
         &[10, 11, 12][..usize::from(trial.players)],
         ms(0),
     )
     .unwrap();
-    let game = |slot| Game::new(slot, trial.idle);
+    let event = trial.event.clone();
+    let game = |slot| Game::new(slot, &event, trial.idle);
     let mut games: Vec<Game> = (0..trial.players).map(game).collect();
     for t in (0..).step_by(4) {
         let now = ms(t);
@@ -741,7 +831,7 @@ fn lost_repeated_and_overtaken_packets_change_nothing() {
 /// The first 5 seconds of one player's packets to the relay are lost.
 #[test]
 fn a_hello_lost_one_way_comes_through_later() {
-    let cut: Cut = |now, way| now < ms(5_000) && way == Way::Up(1);
+    let cut: Cut = |now, way, _| now < ms(5_000) && way == Way::Up(1);
     let e = play(Trial {
         cut,
         ..trial(1, 0, 300)
@@ -753,7 +843,7 @@ fn a_hello_lost_one_way_comes_through_later() {
 #[test]
 fn an_outage_shorter_than_the_limit_is_made_up() {
     // Everything of player 1 is lost for 1.9 s, from 4 s on.
-    let cut: Cut = |now, way| {
+    let cut: Cut = |now, way, _| {
         (ms(4_000)..ms(5_900)).contains(&now) && matches!(way, Way::Up(1) | Way::Down(1))
     };
     let clean = play(trial(0, 0, 900));
@@ -773,11 +863,11 @@ fn an_outage_shorter_than_the_limit_is_made_up() {
 #[test]
 fn a_longer_outage_takes_out_the_player_it_is_on() {
     let cuts: [Cut; 4] = [
-        |now, way| now >= ms(4_000) && matches!(way, Way::Up(1) | Way::Down(1)),
-        |now, way| now >= ms(4_000) && way == Way::Up(1),
-        |now, way| now >= ms(4_000) && way == Way::Down(1),
+        |now, way, _| now >= ms(4_000) && matches!(way, Way::Up(1) | Way::Down(1)),
+        |now, way, _| now >= ms(4_000) && way == Way::Up(1),
+        |now, way, _| now >= ms(4_000) && way == Way::Down(1),
         // 2.1 s, then it is there again.
-        |now, way| {
+        |now, way, _| {
             (ms(4_000)..ms(6_100)).contains(&now) && matches!(way, Way::Up(1) | Way::Down(1))
         },
     ];
@@ -872,7 +962,7 @@ fn three_players_race_by_the_same_rules() {
 #[test]
 fn the_last_packets_can_be_lost() {
     let clean = play(trial(3, 0, 600));
-    let cut: Cut = |now, _| (ms(7_300)..ms(8_900)).contains(&now);
+    let cut: Cut = |now, _, _| (ms(7_300)..ms(8_900)).contains(&now);
     assert!((ms(7_300)..ms(8_000)).contains(&clean.at), "{:?}", clean.at);
     let e = play(Trial {
         cut,
@@ -880,6 +970,23 @@ fn the_last_packets_can_be_lost() {
     });
     assert_eq!(e.relay.phase(), RelayPhase::Closed(Verdict::Agreed));
     assert!(e.at > ms(8_900), "{:?}", e.at);
+}
+
+/// A report can come before the last input of the player it is from: the
+/// others need that input to finish too, wherever the player has gone since.
+#[test]
+fn the_last_input_comes_after_the_report() {
+    let cut: Cut = |now, way, p| {
+        let is_input = matches!((way, &p.message), (Way::Up(1), Message::Input(_)));
+        is_input && (ms(7_000)..ms(8_900)).contains(&now)
+    };
+    let e = play(Trial {
+        cut,
+        ..trial(3, 0, 600)
+    });
+    assert_eq!(e.relay.phase(), RelayPhase::Closed(Verdict::Agreed));
+    assert!((ms(8_900)..ms(9_500)).contains(&e.at), "{:?}", e.at);
+    assert!(e.games[0].stalled > 300, "{}", e.games[0].stalled);
 }
 
 /// What a player sends, with the headers of IP and UDP, in bytes a second.
@@ -919,7 +1026,7 @@ fn the_steady_upload_is_small() {
 }
 
 /// With frames every game plays what the relay sends, also for itself, and
-/// goes on without a player that left.
+/// goes on without a player that left, once it was told of it.
 #[test]
 fn frames_are_the_only_input_there_is() {
     let framed = Event {
@@ -929,27 +1036,19 @@ fn frames_are_the_only_input_there_is() {
     let (mut p, _) = player_in("racing", framed);
     p.push(pad(5)).unwrap();
     assert_eq!(p.next_inputs(), None, "its own sample is not official");
-    let mut first = Inputs::default();
-    (first[0], first[1]) = (Some(pad(0)), Some(pad(7)));
-    let mut second = Inputs::default();
-    second[0] = Some(pad(5));
+    let first = frame(&[pad(0), pad(7)], 1);
+    let second = frame(&[pad(5)], 0);
     let frames = Message::Frames(Frames {
         first_tick: 0,
-        lead: -20,
-        frames: vec![
-            Frame {
-                samples: first,
-                filled: 1,
-            },
-            Frame {
-                samples: second,
-                filled: 0,
-            },
-        ],
+        lead: Some(20),
+        frames: vec![first, second],
     });
-    p.receive(&packet(RELAY, 0, 2, frames.clone()), ms(1))
-        .unwrap();
-    p.receive(&packet(RELAY, 0, 2, frames), ms(2)).unwrap();
+    for now in [ms(1), ms(2)] {
+        p.receive(&packet(RELAY, 0, 2, frames.clone()), now)
+            .unwrap();
+    }
+    let run: Vec<Inputs> = std::iter::from_fn(|| p.next_inputs()).collect();
+    assert_eq!(run, [first.samples; 3]);
     let gone = Dropped {
         slot: 1,
         tick: 3,
@@ -957,11 +1056,13 @@ fn frames_are_the_only_input_there_is() {
     };
     p.receive(&packet(RELAY, 3, 2, Message::Dropped(gone)), ms(3))
         .unwrap();
-    assert_eq!((p.lead(), p.ends_at()), (Some(-20), None));
+    assert_eq!(p.next_inputs(), None, "the frame has to come again");
+    p.receive(&packet(RELAY, 0, 2, frames), ms(4)).unwrap();
+    assert_eq!((p.lead(), p.ends_at()), (Some(20), None));
     let sent = p.poll(ms(4));
     assert!(sent.iter().all(|p| p.need_tick == 6), "{sent:?}");
     let run: Vec<Inputs> = std::iter::from_fn(|| p.next_inputs()).collect();
-    assert_eq!(run, [first, first, first, second, second, second]);
+    assert_eq!(run, [second.samples; 3]);
     let outcomes = [Outcome::Finished, Outcome::Dropped];
     p.finish(result(6, 0, &outcomes), ms(5)).unwrap();
 }
@@ -978,9 +1079,12 @@ fn blocks_reach_the_other_player() {
         let mut hello = hello(slot);
         hello.pick.loadout = loadout;
         let block = &blocks[usize::from(slot)];
-        Player::new(RACE, slot, hello, Some(block), ms(0))
+        Player::new(place(slot, &event), hello, Some(block), ms(0))
     };
-    let right = |slot: u8| with_block(slot, Loadout::of_block(&blocks[usize::from(slot)]));
+    let right = |slot: u8| {
+        let loadout = Loadout::of_block(&blocks[usize::from(slot)]);
+        with_block(slot, loadout).unwrap()
+    };
     let settle = |players: &mut [Player; 2]| {
         let mut relay = Relay::new(RACE, event.clone(), &[10, 11], ms(0)).unwrap();
         for now in (0..40).map(|n| ms(n * 10)) {
@@ -1002,9 +1106,23 @@ fn blocks_reach_the_other_player() {
     assert_eq!(players[0].block(0), None, "its own is its own");
 
     // A pick that says another block than the one that comes.
-    let mut players = [right(0), with_block(1, Loadout::Block(1))];
+    let wrong = Some(Error::Value("player data"));
+    assert_eq!(with_block(1, Loadout::Block(1)).err(), wrong);
+    assert_eq!(with_block(1, Loadout::Preset(0)).err(), wrong);
+    let mut relay = Relay::new(RACE, event.clone(), &[10, 11], ms(0)).unwrap();
+    let mut other = hello(1);
+    other.pick.loadout = Loadout::Block(1);
+    let hellos = [(0, hello(0)), (1, other)];
+    for (slot, hello) in hellos {
+        let hello = packet(slot, 1, 0, Message::Hello(hello));
+        relay.receive(slot, &hello, ms(0)).unwrap();
+    }
+    for (number, piece) in (2..).zip(PlayerData::split(1, &blocks[1])) {
+        let piece = packet(1, number, 0, Message::PlayerData(piece));
+        relay.receive(1, &piece, ms(0)).unwrap();
+    }
     let refused = Verdict::Refused(Mismatch::PlayerData);
-    assert_eq!(settle(&mut players), RelayPhase::Closed(refused));
+    assert_eq!(relay.phase(), RelayPhase::Closed(refused));
 
     // The same from the relay, piece by piece.
     let mut described = race(event.clone());
@@ -1018,22 +1136,25 @@ fn blocks_reach_the_other_player() {
         p.receive(&packet(RELAY, 1, 1, race), ms(0)).unwrap();
         for (number, piece) in (2..).zip(PlayerData::split(1, block)) {
             assert_eq!(p.block(1), None);
+            let early = p.loaded(&[0, 1], 7, ms(0));
+            assert_eq!(early, Err(Violation::Phase), "before all of it is here");
             let piece = Message::PlayerData(piece);
             p.receive(&packet(RELAY, number, 1, piece), ms(0)).unwrap();
         }
         assert_eq!(p.phase(), want);
+        let is_right = want == PlayerPhase::Loading;
+        assert_eq!(p.loaded(&[0, 1], 7, ms(0)).is_ok(), is_right);
     }
-    let (mut p, next) = player_in("loading", event.clone());
-    for (n, slot, piece, why) in [
-        (0, 0, 0, Violation::Address),
-        (1, 2, 0, Violation::Address),
-        (2, 1, 1, Violation::Conflict),
+    let (mut p, _) = player_in("joining", event.clone());
+    let race = Message::Race(described);
+    p.receive(&packet(RELAY, 1, 1, race), ms(0)).unwrap();
+    for (slot, piece, why) in [
+        (0, 0, Violation::Address),
+        (2, 0, Violation::Address),
+        (1, 1, Violation::Conflict),
     ] {
         let piece = PlayerData::split(slot, &blocks[1]).remove(piece);
-        let got = p.receive(
-            &packet(RELAY, next + n, 0, Message::PlayerData(piece)),
-            ms(0),
-        );
+        let got = p.receive(&packet(RELAY, 2, 0, Message::PlayerData(piece)), ms(0));
         assert_eq!(got, Err(why));
     }
 }
@@ -1042,28 +1163,33 @@ fn blocks_reach_the_other_player() {
 /// when the way there and back are alike, and also when it has passed.
 #[test]
 fn the_start_is_one_moment() {
-    let relay_clock = u32::MAX - 500_000;
-    for (way, late) in [(0, 0), (40, 0), (40, 1_970), (40, 3_000)] {
+    let file = json::file(include_str!("fixtures/times.json"));
+    for case in list(&file["starts"]) {
         let (mut p, _) = player_in("ready", event());
-        // The player sent at 100 ms; the relay answered `late` ms after it
-        // came, on its own clock, and had decided on a start 1 s away.
-        let echo = Echo {
-            sent: 100_000,
-            held: late * 1_000,
-        };
-        let start = Message::Start(Start {
-            at: relay_clock.wrapping_add(1_000_000),
-        });
+        p.poll(ms(0));
+        let echo = &case["echo"];
         let start = Packet {
-            sent: relay_clock.wrapping_add(late * 1_000),
-            echo: Some(echo),
-            ..packet(RELAY, 2, 2, start)
+            sent: int(&case["sent"]),
+            echo: echo.is_object().then(|| Echo {
+                sent: int(&echo["sent"]),
+                held: int(&echo["held"]),
+            }),
+            ..packet(
+                RELAY,
+                2,
+                2,
+                Message::Start(Start {
+                    at: int(&case["at"]),
+                }),
+            )
         };
-        p.poll(ms(100));
-        let now = ms(u64::from(100 + 2 * way + late));
+        let now = Duration::from_micros(int(&case["now"]));
         p.receive(&start, now).unwrap();
-        let want = ms(u64::from(100 + way + 1_000));
-        assert_eq!(p.start(), Some(want), "{way} {late}");
+        let want = Duration::from_micros(int(&case["start"]));
+        assert_eq!(p.start(), Some(want), "{}", case["why"]);
+        // It comes again later and moves nothing.
+        p.receive(&start, now + ms(900)).unwrap();
+        assert_eq!(p.start(), Some(want));
     }
 }
 
@@ -1132,13 +1258,22 @@ fn a_report_has_to_fit_the_race() {
             false,
             false,
         ),
+        // Before the first tick nobody can have finished.
         (
-            3,
+            0,
+            [Riding, Quit, Riding],
+            gone(0, Departure::Quit),
+            true,
+            false,
+        ),
+        (
+            0,
             [Finished, Quit, Riding],
             gone(0, Departure::Quit),
             false,
-            true,
+            false,
         ),
+        (0, [Finished, Finished, Riding], None, false, false),
     ];
     for (n, (ticks, outcomes, gone, forwarded, framed)) in cases.into_iter().enumerate() {
         for (delivery, want) in [(Delivery::Forwarded, forwarded), (Delivery::Framed, framed)] {
@@ -1148,7 +1283,6 @@ fn a_report_has_to_fit_the_race() {
             };
             let (mut p, _) = player_in("racing", event);
             p.push(pad(1)).unwrap();
-            let samples = [Some(pad(1)), Some(pad(1)), None, None, None, None];
             let others = match delivery {
                 Delivery::Forwarded => Message::PeerInput(PeerInput {
                     slot: 1,
@@ -1156,53 +1290,35 @@ fn a_report_has_to_fit_the_race() {
                 }),
                 Delivery::Framed => Message::Frames(Frames {
                     first_tick: 0,
-                    lead: 0,
-                    frames: vec![Frame { samples, filled: 0 }],
+                    lead: None,
+                    frames: vec![frame(&[pad(1); 2], 0)],
                 }),
             };
-            p.receive(&packet(RELAY, 0, 0, others), ms(0)).unwrap();
+            if ticks > 0 {
+                p.receive(&packet(RELAY, 0, 0, others), ms(0)).unwrap();
+            }
             (0..ticks).for_each(|_| assert!(p.next_inputs().is_some()));
             if let Some(gone) = gone {
                 let gone = packet(RELAY, 3, 0, Message::Dropped(gone));
                 p.receive(&gone, ms(0)).unwrap();
             }
-            let got = p.finish(result(ticks, 0, &outcomes), ms(0));
+            let got = p.finish(result(ticks, 7, &outcomes), ms(0));
             assert_eq!(got.is_ok(), want, "case {n}, {delivery:?}");
         }
     }
 }
 
-/// Equal reports don't make up for hashes that differed on the way, and the
-/// relay doesn't stop the race for them.
+/// A hash is of the tick just run, and goes out once.
 #[test]
-fn hashes_that_differ_once_are_a_dispute() {
-    let long = Message::Input(input(&vec![pad(0); 20]));
-    let hash = |hash| Message::StateHash(StateHash { ticks: 60, hash });
-    for (second, want) in [(5, Verdict::Agreed), (6, Verdict::Disputed)] {
-        let (mut r, _) = relay_in("racing");
-        for (slot, value) in [(0, 5), (1, second)] {
-            r.receive(slot, &packet(slot, 0, 0, long.clone()), ms(1_900))
-                .unwrap();
-            let early = r.receive(slot, &packet(slot, 0, 0, hash(value)), ms(1_900));
-            assert_eq!(early.is_err(), slot == 0, "before the other's input");
-            if slot == 1 {
-                let first = packet(0, 0, 0, hash(5));
-                r.receive(0, &first, ms(1_900)).unwrap();
-            }
-        }
-        assert_eq!(r.phase(), RelayPhase::Racing);
-        for slot in 0..2 {
-            let report = Message::Result(result(60, 9, &[Outcome::Finished; 2]));
-            r.receive(slot, &packet(slot, 3, 0, report), ms(2_500))
-                .unwrap();
-        }
-        assert_eq!(r.phase(), RelayPhase::Closed(want));
-    }
+fn a_hash_is_sent_once() {
     let (mut p, _) = player_in("racing", event());
-    p.hash(StateHash { ticks: 60, hash: 5 });
+    let hash = |ticks| StateHash { ticks, hash: 7 };
+    assert_eq!(p.hash(hash(60)), Err(Violation::Report));
+    p.hash(hash(0)).unwrap();
     let sent = |p: &mut Player, now| {
         let packets = p.poll(now);
-        packets.iter().filter(|p| p.message == hash(5)).count()
+        let is_it = |p: &&Packet| p.message == Message::StateHash(hash(0));
+        packets.iter().filter(is_it).count()
     };
     assert_eq!([sent(&mut p, ms(1)), sent(&mut p, ms(2))], [1, 0]);
 }
@@ -1253,10 +1369,10 @@ fn a_second_or_a_wrong_answer_is_refused() {
 
     let (mut r, next) = relay_in("loading");
     let ready = |race| Message::Ready(Ready { race, opening: 7 });
-    let wrong = r.receive(0, &packet(0, next, 0, ready(1)), ms(0));
+    let wrong = r.receive(0, &packet(0, next, 1, ready(1)), ms(0));
     assert_eq!(wrong, Err(Violation::Conflict));
     let again = ready(race(event()).digest(&RACE));
-    let again = r.receive(1, &packet(1, 3, 0, again), ms(0));
+    let again = r.receive(1, &packet(1, 3, 1, again), ms(0));
     assert_eq!(again, Err(Violation::Phase));
     assert_eq!(r.phase(), RelayPhase::Loading);
 
@@ -1316,11 +1432,9 @@ fn the_relay_sends_no_more_than_it_has_to() {
     };
     let (mut r, _) = relay_in("racing");
     // Everything up to the start is received, so only input is left.
-    for now in 0..3 {
-        for (slot, p) in r.poll(ms(now)) {
-            let answer = packet(slot, 0, p.number, Message::KeepAlive);
-            r.receive(slot, &answer, ms(now)).unwrap();
-        }
+    for slot in 0..2 {
+        let answer = packet(slot, 0, 2, Message::KeepAlive);
+        r.receive(slot, &answer, ms(1)).unwrap();
     }
     let first = kinds(&mut r, 0, 100);
     assert_eq!(first, ["peer-input"]);
@@ -1369,12 +1483,209 @@ fn a_player_can_be_taken_out() {
     }
     // Both, one after the other: nobody is left to report.
     let (mut r, _) = relay_in("racing");
+    // Nobody is there.
+    r.remove(2, Departure::Quit, ms(0));
+    assert_eq!((r.phase(), r.gone().len()), (RelayPhase::Racing, 0));
     r.remove(0, Departure::BadPackets, ms(0));
     r.remove(0, Departure::Quit, ms(0));
     r.remove(1, Departure::Quit, ms(0));
     let reasons: Vec<Departure> = r.gone().iter().map(|g| g.reason).collect();
     assert_eq!(reasons, [Departure::BadPackets, Departure::Quit]);
     assert_eq!(r.phase(), RelayPhase::Closed(Verdict::NoResult));
+    let stranger = packet(2, 0, 0, Message::KeepAlive);
+    assert_eq!(r.receive(2, &stranger, ms(0)), Err(Violation::Address));
+}
+
+/// The input that isn't acknowledged is never more than 4 seconds, whatever
+/// else goes on: who doesn't say that it has any is out.
+#[test]
+fn a_player_that_acknowledges_no_input_is_out() {
+    let (mut r, _) = relay_in("racing");
+    let last = |slot, n: u32, need_tick| {
+        let first_tick = n * 3;
+        let samples = vec![pad(0)];
+        let input = Message::Input(Input {
+            first_tick,
+            samples,
+        });
+        Packet {
+            need_tick,
+            ..packet(slot, 0, 2, input)
+        }
+    };
+    // Tick 0 is at 2 s. Both send a sample every 25 ms; player 1 has all of
+    // player 0's, and player 0 says it has none.
+    for n in 1..=160 {
+        let now = ms(2_000 + u64::from(n) * 25);
+        assert_eq!(r.phase(), RelayPhase::Racing, "{now:?}");
+        for slot in 0..2 {
+            let need_tick = if slot == 1 { n * 3 } else { 0 };
+            r.receive(slot, &last(slot, n, need_tick), now).unwrap();
+        }
+        r.poll(now);
+    }
+    let gone = [Dropped {
+        slot: 0,
+        tick: 483,
+        reason: Departure::Silent,
+    }];
+    assert_eq!((r.phase(), r.gone()), (RelayPhase::Reporting, &gone[..]));
+
+    // The same from the other end, when the relay acknowledges nothing.
+    let (mut p, _) = player_in("racing", event());
+    (0..160).for_each(|_| p.push(pad(0)).unwrap());
+    p.poll(ms(1));
+    assert_eq!(p.phase(), PlayerPhase::Racing);
+    p.push(pad(0)).unwrap();
+    p.poll(ms(2));
+    assert_eq!(p.phase(), PlayerPhase::Closed(End::LinkLost));
+}
+
+/// Values that no packet can have don't get in through the API either.
+#[test]
+fn limits_hold_without_the_wire() {
+    let sixth = place(6, &event());
+    let sixth = Player::new(sixth, hello(0), None, ms(0)).err();
+    assert_eq!(sixth, Some(Error::Value("slot")));
+    let stranger = Player::new(place(0, &event()), hello(10), None, ms(0)).err();
+    assert_eq!(stranger, Some(Error::Value("character")));
+
+    let (mut p, _) = player_in("joining", event());
+    let mut slow = race(event());
+    slow.event.ticks_per_sample = 0;
+    let got = p.receive(&packet(RELAY, 1, 1, Message::Race(slow)), ms(0));
+    let why = Error::Value("ticks per sample");
+    assert_eq!(got, Err(Violation::Limits(why)));
+
+    // A finish without its tick can't be sent, so it isn't taken.
+    let (mut p, _) = player_in("racing", event());
+    p.push(pad(0)).unwrap();
+    let others = PeerInput {
+        slot: 1,
+        input: input(&[pad(0)]),
+    };
+    p.receive(&packet(RELAY, 0, 0, Message::PeerInput(others)), ms(0))
+        .unwrap();
+    (0..3).for_each(|_| assert!(p.next_inputs().is_some()));
+    let mut report = result(3, 0, &[Outcome::Finished; 2]);
+    report.standings[0].finish_tick = 0;
+    let why = Error::Value("finish tick");
+    assert_eq!(p.finish(report, ms(0)), Err(Violation::Limits(why)));
+    assert_eq!(p.phase(), PlayerPhase::Racing);
+}
+
+/// The rule by which a relay closes frames, done with the crate's tracks. No
+/// relay here does it yet: this is for the rule and for [`Track::skip`].
+fn close(case: &Value) -> (Vec<Frame>, [Vec<Option<u32>>; 2], Vec<Dropped>) {
+    let stride: u8 = int(&case["ticks_per_sample"]);
+    let rate: u64 = int(&case["tick_rate"]);
+    let neutral = Sample::new(&vec![0; int(&case["channels"])]).unwrap();
+    let (mut frames, mut leads, mut gone) = (Vec::new(), [vec![], vec![]], Vec::<Dropped>::new());
+    let mut tracks: [Track<Sample>; 2] = std::array::from_fn(|_| Track::new(stride).unwrap());
+    let mut came: [Vec<(u32, i64)>; 2] = Default::default();
+    let mut fills = [0; 2];
+    let deadline = |tick: u32| (u64::from(tick) * 1_000_000).div_ceil(rate) as i64;
+    let most = (2 * rate).div_ceil(stride.into());
+
+    let mut events: Vec<&Value> = list(&case["events"]).iter().collect();
+    events.sort_by_key(|e| e["at"].as_i64());
+    let until = json!({ "at": case["until"].as_i64().unwrap() + 1 });
+    for event in events.into_iter().chain([&until]) {
+        let now = event["at"].as_i64().unwrap();
+        loop {
+            let tick = frames.len() as u32 * u32::from(stride);
+            let out = |slot: usize| gone.iter().any(|g| usize::from(g.slot) == slot);
+            let left: Vec<usize> = (0..2).filter(|slot| !out(*slot)).collect();
+            let there = left.iter().all(|slot| tracks[*slot].at(tick).is_some());
+            if left.is_empty() || !there && deadline(tick) >= now {
+                break;
+            }
+            let before = frames.last().copied();
+            let mut closed = frame(&[], 0);
+            for slot in left {
+                let own = tracks[slot].at(tick).copied();
+                let last = before.map_or(Some(neutral), |f: Frame| f.samples[slot]);
+                closed.samples[slot] = own.or(last);
+                let at = came[slot].iter().find(|(t, _)| *t == tick);
+                leads[slot].push(at.map(|(_, at)| (deadline(tick) - at) as u32));
+                fills[slot] = if own.is_some() { 0 } else { fills[slot] + 1 };
+                if own.is_none() {
+                    closed.filled |= 1 << slot;
+                }
+                if fills[slot] == most {
+                    gone.push(Dropped {
+                        slot: slot as u8,
+                        tick: tick + u32::from(stride),
+                        reason: Departure::Silent,
+                    });
+                }
+                tracks[slot].skip(tick + u32::from(stride));
+            }
+            frames.push(closed);
+        }
+        let Some(slot) = event["slot"].as_u64().map(|s| s as usize) else {
+            continue;
+        };
+        if event["quit"] == true {
+            gone.push(Dropped {
+                slot: slot as u8,
+                tick: frames.len() as u32 * u32::from(stride),
+                reason: Departure::Quit,
+            });
+            continue;
+        }
+        let next = tracks[slot].next();
+        let samples = json::samples(&event["samples"]);
+        tracks[slot]
+            .accept(int(&event["first_tick"]), &samples, MAX_TICK)
+            .unwrap();
+        let new = (next..tracks[slot].next()).step_by(stride.into());
+        came[slot].extend(new.map(|tick| (tick, now)));
+    }
+    (frames, leads, gone)
+}
+
+#[test]
+fn frames_close_by_the_rule() {
+    let file = json::file(include_str!("fixtures/times.json"));
+    for case in list(&file["closings"]) {
+        let (frames, leads, gone) = close(case);
+        let told = json!({
+            "frames": frames.iter().map(json::frame).collect::<Vec<_>>(),
+            "leads": leads,
+            "dropped": gone.iter().map(json::dropped).collect::<Vec<_>>(),
+        });
+        for key in ["frames", "leads", "dropped"] {
+            assert_eq!(told[key], case[key], "{}: {key}", case["why"]);
+        }
+        // What was closed is what a player takes.
+        let event = Event {
+            profile: Profile::Test,
+            delivery: Delivery::Framed,
+            tick_rate: int(&case["tick_rate"]),
+            ticks_per_sample: int(&case["ticks_per_sample"]),
+            channels: int(&case["channels"]),
+            ..event()
+        };
+        let (mut p, mut next) = player_in("racing", event);
+        for gone in gone {
+            p.receive(&packet(RELAY, next, 2, Message::Dropped(gone)), ms(1))
+                .unwrap_or_else(|e| panic!("{}: {e}", case["why"]));
+            next += 1;
+        }
+        let mut ran = 0;
+        for (n, frames) in (0..).zip(frames.chunks(16)) {
+            let frames = Frames {
+                first_tick: n * 16 * int::<u32>(&case["ticks_per_sample"]),
+                lead: None,
+                frames: frames.to_vec(),
+            };
+            p.receive(&packet(RELAY, 0, 2, Message::Frames(frames)), ms(1))
+                .unwrap_or_else(|e| panic!("{}: {e}", case["why"]));
+            ran += std::iter::from_fn(|| p.next_inputs()).count();
+        }
+        assert_eq!(ran, frames.len() * int::<usize>(&case["ticks_per_sample"]));
+    }
 }
 
 #[test]

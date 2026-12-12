@@ -117,6 +117,26 @@ pub fn read_hello(v: &Value) -> Hello {
     }
 }
 
+pub fn read_assignment(race: [u8; 16], v: &Value) -> Assignment {
+    Assignment {
+        race,
+        slot: int(&v["slot"]),
+        persona: wide(&v["persona"]),
+        profile: named(&v["profile"], &[Profile::Play, Profile::Test]),
+        ranked: v["ranked"].as_bool().unwrap(),
+        delivery: named(&v["delivery"], &[Delivery::Forwarded, Delivery::Framed]),
+    }
+}
+
+/// Samples by slot, as an object with the slots as its keys.
+pub fn inputs(v: &Value) -> Inputs {
+    let mut all = Inputs::default();
+    for (slot, values) in v.as_object().unwrap() {
+        all[slot.parse::<usize>().unwrap()] = Some(sample(values));
+    }
+    all
+}
+
 pub fn read_event(v: &Value) -> Event {
     let random: Vec<u32> = list(&v["random"]).iter().map(int).collect();
     Event {
@@ -163,15 +183,20 @@ fn input(i: &Input) -> Value {
     json!({ "first_tick": i.first_tick, "samples": samples })
 }
 
+pub fn dropped(m: &Dropped) -> Value {
+    json!({ "slot": m.slot, "tick": m.tick, "reason": name(m.reason) })
+}
+
+pub fn frame(f: &Frame) -> Value {
+    let there = (f.samples.iter().enumerate()).filter_map(|(i, s)| Some((i, s.as_ref()?)));
+    let samples: Map<_, _> = there
+        .map(|(i, s)| (i.to_string(), json!(s.values())))
+        .collect();
+    let filled: Vec<u8> = (0..8).filter(|i| f.filled >> i & 1 != 0).collect();
+    json!({ "samples": samples, "filled": filled })
+}
+
 fn frames(m: &Frames) -> Value {
-    let frame = |f: &Frame| {
-        let there = (f.samples.iter().enumerate()).filter_map(|(i, s)| Some((i, s.as_ref()?)));
-        let samples: Map<_, _> = there
-            .map(|(i, s)| (i.to_string(), json!(s.values())))
-            .collect();
-        let filled: Vec<u8> = (0..8).filter(|i| f.filled >> i & 1 != 0).collect();
-        json!({ "samples": samples, "filled": filled })
-    };
     let frames: Vec<Value> = m.frames.iter().map(frame).collect();
     json!({ "first_tick": m.first_tick, "lead": m.lead, "frames": frames })
 }

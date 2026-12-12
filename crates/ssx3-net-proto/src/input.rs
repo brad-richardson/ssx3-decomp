@@ -41,6 +41,14 @@ impl Sample {
         self.channels
     }
 
+    /// The bytes [`Sample::write`] takes.
+    fn size(&self, before: Option<&Sample>) -> usize {
+        if before == Some(self) {
+            return 1;
+        }
+        4 + self.values.iter().filter(|v| **v != 0).count()
+    }
+
     /// [`SAME`] for a sample equal to `before`, else the game's bytes: the
     /// channel count, a 24-bit mask of the channels that are not 0, and the
     /// value of each of those.
@@ -97,19 +105,24 @@ impl Input {
     /// The samples of `track` from `tick` on, as many as fit in a packet.
     /// Older ones come first: the receiver can't use a sample after a gap.
     pub fn of(track: &Track<Sample>, tick: u32) -> Input {
-        // The slot of a `PeerInput`, the tick and the count.
-        let mut left = MAX_PACKET - HEADER_BYTES - 6;
-        let (first_tick, samples) = track.from(tick);
-        let fits = |s: &&Sample| {
-            let bytes = 4 + s.values().iter().filter(|v| **v != 0).count();
-            let rest = left.checked_sub(bytes);
-            left = rest.unwrap_or(0);
-            rest.is_some()
-        };
-        let samples = samples.take(MAX_SAMPLES).take_while(fits);
+        Input::within(MAX_PACKET - HEADER_BYTES, track, tick)
+    }
+
+    /// As many as fit in `room` bytes, with the tick and the count.
+    fn within(room: usize, track: &Track<Sample>, tick: u32) -> Input {
+        let mut left = room - 5;
+        let (first_tick, all) = track.from(tick);
+        let mut samples: Vec<Sample> = Vec::new();
+        for s in all.take(MAX_SAMPLES) {
+            match left.checked_sub(s.size(samples.last())) {
+                Some(rest) => left = rest,
+                None => break,
+            }
+            samples.push(*s);
+        }
         Input {
             first_tick,
-            samples: samples.copied().collect(),
+            samples,
         }
     }
 
@@ -144,6 +157,14 @@ pub struct PeerInput {
     pub input: Input,
 }
 
+impl PeerInput {
+    /// [`Input::of`] for the track of the player in `slot`.
+    pub fn of(slot: u8, track: &Track<Sample>, tick: u32) -> PeerInput {
+        let input = Input::within(MAX_PACKET - HEADER_BYTES - 1, track, tick);
+        PeerInput { slot, input }
+    }
+}
+
 /// What every player's pad is for one sample's ticks. The relay decided it,
 /// and every game plays exactly this, also for its own player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,19 +180,34 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frames {
     pub first_tick: u32,
-    /// How long before its frame closed the receiver's own sample came, in
-    /// microseconds, for the newest frame here; negative when it was late.
-    /// What a player sets its input delay by.
-    pub lead: i32,
+    /// How long before the time its frame had to close the receiver's own
+    /// sample came, in microseconds, for the newest frame here. `None` when
+    /// it was filled in. What a player sets its input delay by.
+    pub lead: Option<u32>,
     pub frames: Vec<Frame>,
 }
 
+/// [`Frames::lead`] of a sample that didn't come.
+const NO_LEAD: u32 = u32::MAX;
+
 impl Frame {
     /// The slots that have a sample, as bits.
-    fn present(&self) -> u8 {
+    pub(crate) fn present(&self) -> u8 {
         (self.samples.iter().enumerate())
             .filter(|(_, s)| s.is_some())
             .fold(0, |m, (i, _)| m | 1 << i)
+    }
+
+    /// A sample that was filled in is the one of the frame before, and before
+    /// the first frame a released one.
+    pub(crate) fn repeats_where_filled(&self, before: Option<&Frame>) -> bool {
+        let filled = |slot: &usize| self.filled >> slot & 1 != 0;
+        (0..self.samples.len())
+            .filter(filled)
+            .all(|slot| match before {
+                Some(before) => self.samples[slot] == before.samples[slot],
+                None => self.samples[slot].is_some_and(|s| s.values().iter().all(|v| *v == 0)),
+            })
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -184,6 +220,7 @@ impl Frames {
     pub(crate) fn check(&self) -> Result<(), Error> {
         limit(self.first_tick <= MAX_TICK, "first tick")?;
         limit((1..=MAX_SAMPLES).contains(&self.frames.len()), "frames")?;
+        limit(self.lead != Some(NO_LEAD), "lead")?;
         self.frames.iter().try_for_each(Frame::check)
     }
 
@@ -191,7 +228,7 @@ impl Frames {
     /// slots filled in, and the samples by slot.
     pub(crate) fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.first_tick.to_le_bytes());
-        out.extend_from_slice(&self.lead.to_le_bytes());
+        out.extend_from_slice(&self.lead.unwrap_or(NO_LEAD).to_le_bytes());
         out.push(self.frames.len() as u8);
         let mut before = [None; MAX_PLAYERS as usize];
         for frame in &self.frames {
@@ -206,7 +243,8 @@ impl Frames {
     }
 
     pub(crate) fn read(r: &mut Reader) -> Result<Frames, Error> {
-        let (first_tick, lead) = (r.u32()?, r.u32()? as i32);
+        let first_tick = r.u32()?;
+        let lead = Some(r.u32()?).filter(|lead| *lead != NO_LEAD);
         let n = r.u8()?;
         let mut frames = Vec::new();
         let mut before = [None; MAX_PLAYERS as usize];

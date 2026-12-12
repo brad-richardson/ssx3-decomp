@@ -12,9 +12,9 @@
 //!    [`Message::Refuse`].
 //! 3. [`Ready`] from each player, with the hash of what it loaded, then one
 //!    [`Start`] from the relay when all are the same.
-//! 4. [`Input`] packets. Each carries every sample the other side hasn't
-//!    acknowledged, so a lost packet is made up by the next one.
-//! 5. A [`StateHash`] every [`HASH_EVERY`] ticks: equal hashes, equal races.
+//! 4. [`Input`] packets. Each starts from what the other side hasn't
+//!    acknowledged, so the next one makes up for a lost one, up to [`WINDOW`].
+//! 5. A [`StateHash`] every [`HASH_EVERY`] ticks, to find races that differ.
 //! 6. [`RaceResult`] from each player, and the relay's [`Verdict`] on them.
 //!
 //! 1 to 3 and 6 are control messages: numbered, and repeated until received.
@@ -40,7 +40,10 @@ mod track;
 mod wire;
 
 pub use input::{Frame, Frames, Input, PeerInput, Sample, CHANNELS, MAX_SAMPLES};
-pub use lobby::{choose, Offer, Server, Unusable, CAPABILITIES_KEY, VERSIONS_KEY};
+pub use lobby::{
+    admit, choose, pair, Build, Fields, Refusal, Server, Terms, Unusable, CAPABILITIES_KEY,
+    VERSIONS_KEY,
+};
 pub use packet::{
     Departure, Dropped, Echo, Message, Outcome, Packet, PlayerData, RaceResult, Ready, Standing,
     Start, StateHash, Verdict, HEADER_BYTES, MAX_PACKET, MAX_PLAYERS, MAX_TICK, PLAYER_DATA_BYTES,
@@ -48,12 +51,13 @@ pub use packet::{
 };
 pub use player::{End, Inputs, Player, PlayerPhase};
 pub use race::{
-    Delivery, Event, Hello, Human, Identity, Loadout, Mismatch, Mode, Pick, Profile, Race,
+    Assignment, Delivery, Event, Hello, Human, Identity, Loadout, Mismatch, Mode, Pick, Profile,
+    Race,
 };
 pub use relay::{Relay, RelayPhase};
 pub use session::{
     Violation, CONTROL_REPEAT, INPUT_AHEAD, INPUT_REPEAT, JOIN_LIMIT, KEEP_ALIVE, LINK_LIMIT,
-    LOAD_LIMIT, REPORT_LIMIT, SILENCE_LIMIT, START_WAIT,
+    LOAD_LIMIT, REPORT_LIMIT, SILENCE_LIMIT, START_WAIT, WINDOW,
 };
 pub use settings::{settings_hash, GAME_DATA, GUEST_AFFECTING};
 pub use state::{RaceState, RiderState, StateChain, HASH_EVERY};

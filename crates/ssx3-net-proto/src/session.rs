@@ -4,10 +4,11 @@
 //!
 //! Neither does any I/O or reads a clock. The caller hands over each packet
 //! received and the time, and sends what `poll` gives it. Times count from
-//! anywhere, the same for every call.
+//! anywhere, the same for every call. Limits are looked at in `poll`: what
+//! comes in at the very moment one passes still counts.
 
-use crate::{Delivery, Dropped, Message, Outcome, Packet, Race, RaceResult};
-use crate::{Echo, Start};
+use crate::wire::Error;
+use crate::{Delivery, Dropped, Echo, Message, Outcome, Packet, Race, RaceResult, Start};
 use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
@@ -33,14 +34,19 @@ pub const START_WAIT: Duration = Duration::from_secs(2);
 /// The player whose input is furthest behind is out when none of it came for
 /// this long.
 pub const SILENCE_LIMIT: Duration = Duration::from_secs(2);
+/// The most input that can be under way: no side keeps more that the other
+/// hasn't acknowledged, and a player takes no more ahead of the tick it is at.
+/// Whoever is further behind is out, whatever else still comes from it.
+pub const WINDOW: Duration = Duration::from_secs(4);
 /// How far ahead of the race's clock a player's input may reach.
 pub const INPUT_AHEAD: Duration = Duration::from_secs(1);
 /// Every report has to be there this long after the first one, or after the
 /// race ended because a player left.
 pub const REPORT_LIMIT: Duration = Duration::from_secs(10);
 
-/// A packet that breaks the protocol. It changes nothing but the
-/// acknowledgements. Loss, repeats and reordering never look like this.
+/// A packet that breaks the protocol. It changes nothing at all: what it
+/// acknowledges isn't looked at, and its control message's number is still
+/// free. Loss, repeats and reordering never look like this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Violation {
     /// Another race's, or from a slot that is not the sender's.
@@ -61,6 +67,8 @@ pub enum Violation {
     Channels,
     /// A report that this race can't have.
     Report,
+    /// A field outside its limits. Decoding lets none of these through.
+    Limits(Error),
 }
 
 impl fmt::Display for Violation {
@@ -75,6 +83,7 @@ impl fmt::Display for Violation {
             Violation::TooFarAhead => "input too far ahead",
             Violation::Channels => "samples of another pad",
             Violation::Report => "not a result of this race",
+            Violation::Limits(e) => return e.fmt(f),
         })
     }
 }
@@ -86,6 +95,11 @@ pub(crate) fn micros(t: Duration) -> u32 {
     t.as_micros() as u32
 }
 
+/// [`WINDOW`] in ticks.
+pub(crate) fn window(tick_rate: u16) -> u32 {
+    ticks_in(WINDOW, tick_rate)
+}
+
 /// The ticks that begin within `t` of tick 0.
 pub(crate) fn ticks_in(t: Duration, tick_rate: u16) -> u32 {
     let ticks = t.as_micros() * u128::from(tick_rate) / 1_000_000;
@@ -94,7 +108,8 @@ pub(crate) fn ticks_in(t: Duration, tick_rate: u16) -> u32 {
 
 impl Start {
     /// When tick 0 runs on this side's clock, from the packet `p` that came
-    /// at `now`.
+    /// at `now`. The way here is taken as half the round trip, rounded down,
+    /// and as 0 when the packet has no echo that makes sense.
     pub(crate) fn here(self, p: &Packet, now: Duration) -> Duration {
         let left = self.at.wrapping_sub(p.sent) as i32;
         let way = p.echo.and_then(|e| e.round_trip(micros(now))).unwrap_or(0) / 2;
@@ -127,7 +142,8 @@ impl RaceResult {
         self.standings.iter().enumerate().all(|(slot, s)| {
             let is_this = |d: &&Dropped| usize::from(d.slot) == slot;
             match s.outcome {
-                Outcome::Finished | Outcome::DidNotFinish => true,
+                // Before the first tick nobody can have done either.
+                Outcome::Finished | Outcome::DidNotFinish => ticks > 0,
                 // Only a player still has to end its race before all do.
                 Outcome::Riding if slot < race.humans.len() => {
                     ended_by.is_some_and(|d| !is_this(&d))
@@ -195,9 +211,11 @@ impl Link {
         self.waiting.push_back(control);
     }
 
-    /// Take in the fields around a packet's message. `true` when the message
-    /// is to be acted on: it is not one that was before.
-    pub fn receive(&mut self, p: &Packet, now: Duration) -> Result<bool, Violation> {
+    /// Look at the fields around a packet's message. `true` when the message
+    /// is to be acted on: it is not one that was before. Nothing changes
+    /// until [`Link::accept`].
+    pub fn check(&self, p: &Packet) -> Result<bool, Violation> {
+        p.check().map_err(Violation::Limits)?;
         if p.race != self.race {
             return Err(Violation::Address);
         }
@@ -205,30 +223,40 @@ impl Link {
         if p.received > self.number || p.received == self.number && !first_sent {
             return Err(Violation::Acknowledgement);
         }
-        let new = match p.number.checked_sub(self.received) {
-            _ if p.number == 0 => true,
-            Some(0) if self.last.as_ref() == Some(&p.message) => false,
-            Some(1) => true,
-            Some(_) => return Err(Violation::Number),
+        match p.number.checked_sub(self.received) {
+            _ if p.number == 0 => Ok(true),
+            Some(0) if self.last.as_ref() == Some(&p.message) => Ok(false),
+            Some(1) => Ok(true),
+            Some(_) => Err(Violation::Number),
             // Overtaken by a later one, which came only after this one had.
-            None => false,
-        };
+            None => Ok(false),
+        }
+    }
+
+    /// Whether the other side has all control messages so far, with `p`.
+    pub fn is_settled_by(&self, p: &Packet) -> bool {
+        let acknowledged = usize::from(p.received == self.number);
+        self.waiting.len() <= acknowledged
+    }
+
+    /// Take in those fields of a packet that was fine as a whole.
+    pub fn accept(&mut self, p: &Packet, now: Duration) {
         if p.received == self.number {
             self.waiting.pop_front();
-            self.number += 1;
+            // No race needs more than 23 of the 255 there are.
+            self.number = self.number.saturating_add(1);
             (self.since, self.tried) = (now, None);
         }
         (self.heard, self.echo) = (now, Some(p.sent));
         if p.number != 0 {
             self.answer_by = Some(now);
-            if new {
+            if p.number > self.received {
                 self.last = Some(p.message.clone());
                 self.received = p.number;
             }
         } else if matches!(p.message, Message::Input(_)) {
             self.answer_by.get_or_insert(now + INPUT_REPEAT);
         }
-        Ok(new)
     }
 
     /// The packet around `message`, which is sent now.

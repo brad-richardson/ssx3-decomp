@@ -2,14 +2,14 @@
 
 use crate::race::check_personas;
 use crate::session::{
-    micros, ticks_in, Link, Violation, INPUT_AHEAD, INPUT_REPEAT, JOIN_LIMIT, LOAD_LIMIT,
+    micros, ticks_in, window, Link, Violation, INPUT_AHEAD, INPUT_REPEAT, JOIN_LIMIT, LOAD_LIMIT,
     REPORT_LIMIT, SILENCE_LIMIT, START_WAIT,
 };
 use crate::wire::Error;
 use crate::{
     Delivery, Departure, Dropped, Event, Hello, Human, Input, Loadout, Message, Mismatch, Packet,
     PeerInput, PlayerData, Race, RaceResult, Sample, Start, StateHash, Track, Verdict, HASH_EVERY,
-    PLAYER_DATA_BYTES, RELAY,
+    MAX_PLAYERS, PLAYER_DATA_BYTES, RELAY,
 };
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -28,7 +28,8 @@ pub enum RelayPhase {
     Closed(Verdict),
 }
 
-/// The hashes kept for players that are behind: 32 s of them at 120 Hz.
+/// The hashes kept to compare others with, the latest ones: 32 s of them at
+/// 120 Hz. An older one isn't compared.
 const HASHES_KEPT: usize = 64;
 
 /// One player, as the relay has it.
@@ -44,6 +45,8 @@ struct Seat {
     moved: Duration,
     /// The next tick of the others' input it needs.
     needs: u32,
+    /// By slot, the end of the others' input that was sent to it at all.
+    emitted: [u32; MAX_PLAYERS as usize],
     /// The ticks of the others' input there were, added up, when it was last
     /// sent some, and when that was.
     fed: (u32, Duration),
@@ -100,15 +103,17 @@ impl Relay {
         }
         check_personas(personas)?;
         event.check(personas.len())?;
+        let track = Track::new(event.ticks_per_sample)?;
         let seat = |persona: &u64| Seat {
             persona: *persona,
             link: Link::new(race, RELAY, now),
             hello: None,
             block: Vec::new(),
             opening: None,
-            track: Track::new(event.ticks_per_sample),
+            track: track.clone(),
             moved: now,
             needs: 0,
+            emitted: Default::default(),
             fed: (0, now),
             gone: None,
             result: None,
@@ -159,18 +164,25 @@ impl Relay {
             return Err(Violation::Address);
         }
         let i = usize::from(slot);
-        let sent = self.within_reach(i);
-        let seat = self.seats.get_mut(i).ok_or(Violation::Address)?;
-        if p.need_tick > sent {
+        let seat = self.seats.get(i).ok_or(Violation::Address)?;
+        let new = seat.link.check(p)?;
+        let ticks = u32::from(self.event.ticks_per_sample);
+        if p.need_tick > self.delivered(i) || !p.need_tick.is_multiple_of(ticks) {
             return Err(Violation::Acknowledgement);
         }
-        let new = seat.link.receive(p, now)?;
-        seat.needs = seat.needs.max(p.need_tick);
         let closed = matches!(self.phase, RelayPhase::Closed(_));
-        if !new || closed || seat.gone.is_some() {
-            return Ok(());
+        if new && !closed && seat.gone.is_none() {
+            self.act(i, p, now)?;
         }
+        let seat = &mut self.seats[i];
+        seat.link.accept(p, now);
+        seat.needs = seat.needs.max(p.need_tick);
         self.forget_acknowledged();
+        Ok(())
+    }
+
+    /// Do what a message says. When it can't be, nothing has changed.
+    fn act(&mut self, i: usize, p: &Packet, now: Duration) -> Result<(), Violation> {
         match &p.message {
             Message::KeepAlive => Ok(()),
             Message::Hello(hello) => self.joined(i, hello, now),
@@ -187,6 +199,10 @@ impl Relay {
                 if self.phase != RelayPhase::Loading || self.seats[i].opening.is_some() {
                     return Err(Violation::Phase);
                 }
+                // It can't have loaded what it doesn't have.
+                if !self.seats[i].link.is_settled_by(p) {
+                    return Err(Violation::Acknowledgement);
+                }
                 if race != Some(ready.race) {
                     return Err(Violation::Conflict);
                 }
@@ -195,7 +211,7 @@ impl Relay {
                 Ok(())
             }
             Message::Quit => {
-                self.remove(slot, Departure::Quit, now);
+                self.remove(p.sender, Departure::Quit, now);
                 Ok(())
             }
             Message::Input(input) => self.input(i, input, now),
@@ -209,6 +225,9 @@ impl Relay {
     /// after its report it changes nothing.
     pub fn remove(&mut self, slot: u8, reason: Departure, now: Duration) {
         let i = usize::from(slot);
+        if i >= self.seats.len() {
+            return;
+        }
         match self.phase {
             RelayPhase::Joining | RelayPhase::Loading => {
                 let left = reason == Departure::Quit;
@@ -314,6 +333,10 @@ impl Relay {
         if self.seats.iter().any(|s| s.opening != Some(first)) {
             return self.close(Verdict::Refused(Mismatch::Opening), now);
         }
+        self.compare(StateHash {
+            ticks: 0,
+            hash: first,
+        });
         self.start = now + START_WAIT;
         let at = micros(self.start);
         for seat in &mut self.seats {
@@ -339,9 +362,17 @@ impl Relay {
         Ok(())
     }
 
-    /// The tick up to which the player in seat `i` can have run: the relay
-    /// had the others' input first. Its own may be still on its way.
-    fn within_reach(&self, i: usize) -> u32 {
+    /// The tick up to which the player in seat `i` was sent everyone else's
+    /// input: it can acknowledge that much, and can have run that far. Its own
+    /// may be still on its way here.
+    fn delivered(&self, i: usize) -> u32 {
+        let others = (0..self.seats.len()).filter(|other| *other != i);
+        let emitted = others.map(|other| self.seats[i].emitted[other]);
+        emitted.min().unwrap_or(0)
+    }
+
+    /// The tick up to which there is everyone else's input for seat `i`.
+    fn there_for(&self, i: usize) -> u32 {
         let others = (self.seats.iter().enumerate()).filter(|(other, _)| *other != i);
         others.map(|(_, s)| s.track.next()).min().unwrap_or(0)
     }
@@ -350,15 +381,21 @@ impl Relay {
         if !matches!(self.phase, RelayPhase::Racing | RelayPhase::Reporting) {
             return Err(Violation::Phase);
         }
-        if hash.ticks > self.within_reach(i) || !hash.ticks.is_multiple_of(HASH_EVERY) {
+        if hash.ticks > self.delivered(i) || !hash.ticks.is_multiple_of(HASH_EVERY) {
             return Err(Violation::TooFarAhead);
         }
-        let known = *self.hashes.entry(hash.ticks).or_insert(hash.hash);
-        self.differs |= known != hash.hash;
+        self.compare(hash);
+        Ok(())
+    }
+
+    /// Hold a hash against every other there is for the same tick: of the
+    /// loaded race, on the way, or of a report.
+    fn compare(&mut self, state: StateHash) {
+        let known = *self.hashes.entry(state.ticks).or_insert(state.hash);
+        self.differs |= known != state.hash;
         if self.hashes.len() > HASHES_KEPT {
             self.hashes.pop_first();
         }
-        Ok(())
     }
 
     fn report(&mut self, i: usize, result: &RaceResult, now: Duration) -> Result<(), Violation> {
@@ -371,9 +408,10 @@ impl Relay {
             Some(_) => return Err(Violation::Conflict),
             None => {}
         }
-        if result.state.ticks > self.within_reach(i) || !result.fits(race, &self.gone) {
+        if result.state.ticks > self.delivered(i) || !result.fits(race, &self.gone) {
             return Err(Violation::Report);
         }
+        self.compare(result.state);
         self.seats[i].result = Some(result.clone());
         self.wait_for_reports(now);
         self.close_when_reported(now, false);
@@ -441,6 +479,12 @@ impl Relay {
             RelayPhase::Loading if waited >= LOAD_LIMIT => self.close(Verdict::Silent, now),
             RelayPhase::Reporting if waited >= REPORT_LIMIT => self.close_when_reported(now, true),
             RelayPhase::Racing => {
+                let most = window(self.event.tick_rate);
+                for slot in 0..self.seats.len() {
+                    if self.there_for(slot) - self.seats[slot].needs > most {
+                        self.remove(slot as u8, Departure::Silent, now);
+                    }
+                }
                 let behind = self.seats.iter().map(|s| s.track.next()).min();
                 for slot in 0..self.seats.len() {
                     let seat = &self.seats[slot];
@@ -498,12 +542,15 @@ impl Relay {
         }
         let wanted = others().filter(|(_, s)| s.track.next() > seat.needs);
         let inputs: Vec<PeerInput> = wanted
-            .map(|(slot, s)| PeerInput {
-                slot,
-                input: Input::of(&s.track, seat.needs),
-            })
+            .map(|(slot, s)| PeerInput::of(slot, &s.track, seat.needs))
             .collect();
-        self.seats[i].fed = (there, now);
+        let seat = &mut self.seats[i];
+        seat.fed = (there, now);
+        for PeerInput { slot, input } in &inputs {
+            let ticks = input.samples.len() as u32 * u32::from(self.event.ticks_per_sample);
+            let emitted = &mut seat.emitted[usize::from(*slot)];
+            *emitted = (*emitted).max(input.first_tick + ticks);
+        }
         inputs
     }
 }

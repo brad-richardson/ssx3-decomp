@@ -23,22 +23,25 @@ pub struct RiderState {
     pub did_not_finish: bool,
 }
 
-/// What is hashed of a race, loaded or after one tick. Only named fields, never ranges
-/// of the game's memory: some words of every rider (pointers, the camera,
-/// which pad is the player's) differ between two games that agree.
+/// What is hashed of a race, loaded or after one tick. Only named fields,
+/// never ranges of the game's memory: some words of every rider (pointers, the
+/// camera, which pad is the player's) differ between two games that agree.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RaceState<'a> {
     /// The generator the race draws from (`Rand_NextGame`, 0x4ff030). Not the
     /// main one (`Rand_NextMain`): particles and cameras draw from it once per
     /// image, so it differs between two games that agree.
     pub random: [u32; 6],
-    /// Every rider of the race in roster order, the computer's too.
+    /// Every rider of the race in roster order, the computer's too. One that
+    /// is out of the race stays in its place, with the fields it had after the
+    /// last tick it was in.
     pub riders: &'a [RiderState],
 }
 
 /// The hash of a whole race so far. Each tick's fields are hashed on top of
-/// the hash before them, so a difference in any tick stays in every later
-/// hash, and one sent every [`HASH_EVERY`] ticks misses nothing in between.
+/// the hash before them, so a difference in any tick shows in the later
+/// hashes too, but for a chance of 1 in 2^64, and one hash every
+/// [`HASH_EVERY`] ticks is enough.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateChain(StateHash);
 

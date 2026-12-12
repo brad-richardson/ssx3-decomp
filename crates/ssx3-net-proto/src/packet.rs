@@ -43,9 +43,11 @@ pub struct Packet {
     pub number: u8,
     /// The number of the last control message received from the other side.
     pub received: u8,
-    /// The next input tick the sender still needs from the receiver. From a
+    /// The next input tick the sender still wants from the receiver. From a
     /// player it is about the others' input, or the relay's frames; from the
-    /// relay about that player's own input. Nothing below it is sent again.
+    /// relay about that player's own input, and with
+    /// [frames](crate::Delivery::Framed) it also moves past what came too
+    /// late. Nothing below it is sent again.
     pub need_tick: u32,
     /// When the packet was sent.
     pub sent: u32,
@@ -220,7 +222,7 @@ pub struct Dropped {
 pub enum Departure {
     /// It sent [`Message::Quit`].
     Quit = 0,
-    /// Its input stopped coming.
+    /// Its input, or its acknowledgements, stopped coming.
     Silent = 1,
     /// Its packets broke the protocol.
     BadPackets = 2,
@@ -274,7 +276,7 @@ impl StateHash {
 }
 
 impl RaceResult {
-    fn check(&self) -> Result<(), Error> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
         self.state.check()?;
         limit(
             (2..=usize::from(MAX_PLAYERS)).contains(&self.standings.len()),
@@ -484,7 +486,7 @@ impl Message {
 }
 
 impl Packet {
-    fn check(&self) -> Result<(), Error> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
         let allowed = match self.message.kind().1 {
             From::Player => self.sender < MAX_PLAYERS,
             From::Relay => self.sender == RELAY,
