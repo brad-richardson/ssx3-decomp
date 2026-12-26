@@ -813,6 +813,8 @@ pub const CANDIDATES: &[(u32, GuestFn, &str)] = &[];
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::difftest::hold_live;
+    use ssx3_game_base::world::World;
     const CROWD_TABLES_GP: u32 = 0x16c8;
     const WOF_TABLES_GP: u32 = 0x16c8;
     const WSUV_TABLES_GP: u32 = 0x16c8;
@@ -1076,6 +1078,7 @@ mod tests {
             let crowd = F + 0x4000;
             c.bus.write32(gp + CROWD_TABLES_GP, p);
             c.bus.write32(p, q);
+            hold_live::<World>(c, p);
             c.bus.write32(q + 8, sets);
             c.bus.write32(sets + 4 * 3, set);
             c.bus.write32(sets + 4 * 7, 0);
@@ -1396,6 +1399,7 @@ mod tests {
             };
             c.bus.write32(GAME_GP + WOF_TABLES_GP, p);
             c.bus.write32(p, q);
+            hold_live::<World>(c, p);
             c.bus.write32(q + 8, table);
             for i in 0..4u32 {
                 c.bus
@@ -1566,6 +1570,7 @@ mod tests {
             c.bus.write32(GAME_GP + WSUV_TABLES_GP, table);
             c.bus.write32(table, table + 0x100);
             c.bus.write32(table + 0x108, table + 0x200);
+            hold_live::<World>(c, table);
             for j in 0..4u32 {
                 let slot = if j == 0 { 0 } else { table + 0x300 + 0x10 * j };
                 c.bus.write32(table + 0x200 + 4 * j, slot);

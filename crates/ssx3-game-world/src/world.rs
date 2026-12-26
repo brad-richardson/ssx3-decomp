@@ -34,6 +34,7 @@ use crate::wscriptcache::read_cache;
 use ssx3_ee_rt::Cpu;
 use ssx3_ee_rt::cpu::{reg::*, sx};
 use ssx3_ee_rt::funcs::GuestFn;
+use ssx3_game_base::world::{World, world_cache, world_painter_man, world_script_cache};
 use ssx3_game_bx::bxstring as bx;
 
 type R<T> = Result<T, Unwound>;
@@ -75,11 +76,6 @@ const WSCRIPT_GET_PROCESSES: u32 = 0x003a_dd10;
 
 const GP_WORLD: u32 = 0x16c8;
 const GP_GRAPHICS_MAN: u32 = 0x2a90;
-const WORLD_CACHE: u32 = 0x00;
-const WORLD_WSCRIPT_CACHE: u32 = 0x04;
-const WORLD_PAINTER: u32 = 0x08;
-const WORLD_VIEW_PAUSE_A: u32 = 0x10;
-const WORLD_VIEW_PAUSE_B: u32 = 0x14;
 
 const GRAPHICS_INTERFACE: u32 = 0x10d8;
 const GRAPHICS_SLOT: u32 = 0x358;
@@ -150,7 +146,7 @@ pub fn world_ctor(c: &mut Cpu, this_full: u64) -> R<u64> {
 
     let cache = call_full(c, MEM_ALLOC, [0x1c00, 0x0049_4d58, 0, 0, 0, 0, 0, 0])?;
     let cache_obj = call_full(c, WORLD_CACHE_CTOR, [cache, 0, 0, 0, 0, 0, 0, 0])?;
-    c.sw(this.wrapping_add(WORLD_CACHE), cache_obj);
+    c.object::<World>(this).cache = cache_obj as u32;
 
     let wscript = call_full(c, MEM_ALLOC, [0x10, 0x0049_4d68, 0, 0, 0, 0, 0, 0])?;
     let wscript_obj = call_full(
@@ -158,13 +154,13 @@ pub fn world_ctor(c: &mut Cpu, this_full: u64) -> R<u64> {
         WSCRIPT_CACHE_CTOR,
         [wscript, this_full, 0, 0, 0, 0, 0, 0],
     )?;
-    c.sw(this.wrapping_add(WORLD_WSCRIPT_CACHE), wscript_obj);
+    c.object::<World>(this).script_cache = wscript_obj as u32;
 
     let painter = call_full(c, MEM_ALLOC, [8, 0x0049_4d78, 0, 0, 0, 0, 0, 0])?;
     let painter_obj = call_full(c, PAINTER_CTOR, [painter, 0, 0, 0, 0, 0, 0, 0])?;
-    c.sw(this.wrapping_add(WORLD_VIEW_PAUSE_A), 0);
-    c.sw(this.wrapping_add(WORLD_VIEW_PAUSE_B), 0);
-    c.sw(this.wrapping_add(WORLD_PAINTER), painter_obj);
+    let world = c.object::<World>(this);
+    world.cleared = [0; 2];
+    world.painter_man = painter_obj as u32;
     call_full(c, WORLD_PATH_INIT, [0xa, 4, 2, 5, 0, 0, 0, 0])?;
 
     Ok(this_full)
@@ -183,20 +179,21 @@ pub fn world_dtor(c: &mut Cpu, this_full: u64, flags_full: u64) -> R<()> {
     let slot = VSlot::read(c, gfx, GRAPHICS_SLOT);
     call_full(c, slot.func as u32, [slot.this(mgr), 0, 0, 0, 0, 0, 0, 0])?;
 
-    let cache = c.lw(this.wrapping_add(WORLD_CACHE));
+    let cache = sx(world_cache(c, this));
     if cache != 0 {
         call_full(c, WORLD_CACHE_DTOR, [cache, 3, 0, 0, 0, 0, 0, 0])?;
     }
-    let wscript = c.lw(this.wrapping_add(WORLD_WSCRIPT_CACHE));
+    let wscript = sx(world_script_cache(c, this));
     if wscript != 0 {
         call_full(c, WSCRIPT_CACHE_DTOR, [wscript, 3, 0, 0, 0, 0, 0, 0])?;
     }
-    let painter = c.lw(this.wrapping_add(WORLD_PAINTER));
+    let painter = sx(world_painter_man(c, this));
     if painter != 0 {
         call_full(c, PAINTER_DTOR, [painter, 3, 0, 0, 0, 0, 0, 0])?;
     }
     call_full(c, FREE_SPHERE_TREE_CACHE, [0; 8])?;
     c.sw((c.g[GP][0] as u32).wrapping_add(GP_WORLD), 0);
+    c.release_object(this);
     if (flags_full & 1) != 0 {
         call_full(c, BUILTIN_DELETE, [this_full, 0, 0, 0, 0, 0, 0, 0])?;
     }
@@ -262,7 +259,7 @@ pub fn world_get_table_entry(c: &mut Cpu, table_full: u64, index_full: u64) -> u
 /// sign-extended pointer).
 fn section_entry_call(c: &mut Cpu, world_full: u64, index_full: u64, callee: u32) -> R<u64> {
     let world = world_full as u32;
-    let cache = c.lw(world.wrapping_add(WORLD_WSCRIPT_CACHE)) as u32;
+    let cache = world_script_cache(c, world);
     let entry = read_cache(c, cache).entry_addr(index_full as u32);
     call_full(c, callee, [sx(entry), 0, 0, 0, 0, 0, 0, 0])
 }
@@ -366,11 +363,11 @@ pub fn world_reset_sections(c: &mut Cpu) -> R<Option<u64>> {
         match stage {
             ResetStage::Check => {
                 let world = st.world_full as u32;
-                let view = c.lw(world);
+                let view = sx(world_cache(c, world));
                 let a0 = sx((view as u32).wrapping_add(0x10));
                 let count_v = call_full(c, STREAMER_GET_SECTION_COUNT, [a0, 0, 0, 0, 0, 0, 0, 0])?;
                 if st.section < count_v {
-                    let view_reload = c.lw(world);
+                    let view_reload = sx(world_cache(c, world));
                     st.view = view_reload;
                     if event_due(c) {
                         *c.state::<ResetSectionsState>() = st;
@@ -397,7 +394,7 @@ pub fn world_reset_sections(c: &mut Cpu) -> R<Option<u64>> {
                     stage = ResetStage::Check;
                     continue;
                 }
-                let cache = c.lw(world);
+                let cache = sx(world_cache(c, world));
                 let map = c.lw((cache as u32).wrapping_add(VIEW_MAP));
                 let section_off = (st.section as u32).wrapping_mul(SECTION_STRIDE);
                 let sections = c.lw((map as u32).wrapping_add(MAP_SECTIONS)) as u32;
@@ -411,7 +408,7 @@ pub fn world_reset_sections(c: &mut Cpu) -> R<Option<u64>> {
                 st.next_section = next_section;
                 st.sub = 0;
                 st.count = count;
-                st.view = c.lw(world);
+                st.view = sx(world_cache(c, world));
                 stage = ResetStage::Sub;
                 continue;
             }
@@ -445,7 +442,7 @@ pub fn world_reset_sections(c: &mut Cpu) -> R<Option<u64>> {
                     mark_section_entry(c, a1_ptr);
                 }
                 if t0 {
-                    let view_reload = c.lw(world);
+                    let view_reload = sx(world_cache(c, world));
                     st.sub = sub_next;
                     st.view = view_reload;
                     if event_due(c) {
@@ -473,29 +470,29 @@ pub fn world_reset_sections(c: &mut Cpu) -> R<Option<u64>> {
 pub fn world_load(c: &mut Cpu, this_full: u64, name_full: u64, file_full: u64) -> R<()> {
     let this = this_full as u32;
     let text = bx::bx_string_ctor_cstr_value(c, name_full)?;
-    let cache = c.lw(this);
+    let cache = sx(world_cache(c, this));
     call_full(c, WORLD_CACHE_RESET, [cache, 0, 0, 0, 0, 0, 0, 0])?;
-    let cache = c.lw(this);
+    let cache = sx(world_cache(c, this));
     call_full(
         c,
         WORLD_CACHE_LOAD,
         [cache, name_full, file_full, 0, 0, 0, 0, 0],
     )?;
-    let cache = c.lw(this) as u32;
+    let cache = world_cache(c, this);
     let count = call_full(
         c,
         STREAMER_GET_SECTION_COUNT,
         [sx(cache.wrapping_add(0x10)), 0, 0, 0, 0, 0, 0, 0],
     )?;
-    let wscript = c.lw(this.wrapping_add(WORLD_WSCRIPT_CACHE));
+    let wscript = sx(world_script_cache(c, this));
     call_full(c, WSCRIPT_CACHE_ALLOC, [wscript, count, 0, 0, 0, 0, 0, 0])?;
-    let cache = c.lw(this) as u32;
+    let cache = world_cache(c, this);
     let count = call_full(
         c,
         STREAMER_GET_SECTION_COUNT,
         [sx(cache.wrapping_add(0x10)), 0, 0, 0, 0, 0, 0, 0],
     )?;
-    let painter = c.lw(this.wrapping_add(WORLD_PAINTER));
+    let painter = sx(world_painter_man(c, this));
     call_full(c, PAINTER_RESIZE, [painter, count, 0, 0, 0, 0, 0, 0])?;
     bx::bx_string_dtor_value(c, text)
 }
@@ -761,10 +758,15 @@ pub const TYPED: &[(u32, GuestFn, &str)] = &[
 mod tests {
     use super::*;
     use crate::difftest::fakes::{self, fall_back, hook, prev_cell};
+    use crate::difftest::hold_live;
     use crate::difftest::{DATA, GAME_GP, Rng};
     use crate::ssx3_ee;
     use ssx3_ee_rt::cpu::reg::{A0, A1, A2, A3, RA, V0};
     use std::ptr::addr_of_mut;
+
+    const WORLD_CACHE: u32 = 0x00;
+    const WORLD_WSCRIPT_CACHE: u32 = 0x04;
+    const WORLD_PAINTER: u32 = 0x08;
 
     /// This module's gate word and magic (`target/gate/native/n30/gates.tsv` row `world`).
     const GATE: u32 = DATA + 0x42d0;
@@ -1074,12 +1076,19 @@ mod tests {
     // (cache, script cache, painter, cleared `+0x10`/`+0x14`), path init arguments and the whole
     // 64-bit returned `self`.
 
-    pair!(
-        old_world_ctor,
-        new_world_ctor,
-        ssx3_ee::s13::f_003a6688__generated,
-        a_world_ctor
-    );
+    fn old_world_ctor(c: &mut Cpu) {
+        ssx3_ee::s13::f_003a6688__generated(c);
+        let v = c.g[V0][0];
+        c.bus.write64(RESULT, v);
+    }
+
+    /// The world is an object from here on.
+    fn new_world_ctor(c: &mut Cpu) {
+        a_world_ctor(c);
+        assert!(c.live_object::<World>(CT_THIS).is_some());
+        let v = c.g[V0][0];
+        c.bus.write64(RESULT, v);
+    }
 
     #[test]
     fn world_ctor_boundary() {
@@ -1102,12 +1111,15 @@ mod tests {
     // delete flag bit 0 clear/set with high bits set; virtual slot signed deltas 0, +, -, 0x7ffc,
     // -0x8000, 0x100, -0x100, 8; whole 64-bit `self`/`flags`.
 
-    pair_void!(
-        old_world_dtor,
-        new_world_dtor,
-        ssx3_ee::s13::f_003a6740__generated,
-        a_world_dtor
-    );
+    fn old_world_dtor(c: &mut Cpu) {
+        ssx3_ee::s13::f_003a6740__generated(c);
+    }
+
+    /// The block is free afterwards: no object may be left to be written over its next owner.
+    fn new_world_dtor(c: &mut Cpu) {
+        a_world_dtor(c);
+        assert!(c.live_object::<World>(DT_THIS).is_none());
+    }
 
     #[test]
     fn world_dtor_boundary() {
@@ -1128,6 +1140,7 @@ mod tests {
                 put32(c, DT_THIS + WORLD_PAINTER, DT_PAINTER);
             }
             put32(c, DT_THIS + 0xc, r.next_u32());
+            hold_live::<World>(c, DT_THIS);
             put32(c, GAME_GP + GP_GRAPHICS_MAN, DT_MGR);
             put32(c, DT_MGR + GRAPHICS_INTERFACE, DT_VT);
             let deltas: [i16; 8] = [0, 4, -4, 0x7ffc, i16::MIN, 0x100, -0x100, 8];
@@ -1358,6 +1371,7 @@ mod tests {
     fn setup_section_getter(c: &mut Cpu, seed: u32, entry: u32) {
         let mut r = prepare(c, seed, entry);
         put32(c, G_WORLD + WORLD_WSCRIPT_CACHE, G_CACHE);
+        hold_live::<World>(c, G_WORLD);
         put32(c, G_CACHE + SCRIPT_CACHE_ENTRIES, G_ENTRIES);
         for i in 0..4u32 {
             let e = G_ENTRIES + SCRIPT_ENTRY_STRIDE * i;
@@ -1488,6 +1502,7 @@ mod tests {
             put32(c, p, r.next_u32());
         }
         put32(c, R_WORLD, R_A);
+        hold_live::<World>(c, R_WORLD);
         put32(c, R_A + VIEW_MAP, R_B);
         put32(c, R_A + VIEW_TABLE, R_TBL);
         put32(c, R_B + MAP_SECTIONS, R_SECS);
@@ -1929,6 +1944,7 @@ mod tests {
         put32(c, LD_WORLD, LD_CACHE);
         put32(c, LD_WORLD + 4, LD_WSC);
         put32(c, LD_WORLD + 8, LD_PAINTER);
+        hold_live::<World>(c, LD_WORLD);
         let name: u64 = match (seed >> 4) % 4 {
             0 => 0,
             1 => {

@@ -687,10 +687,12 @@ pub const TYPED: &[(u32, GuestFn, &str)] = &[
 mod tests {
     use super::*;
     use crate::difftest::fakes::{self, fall_back, hook, prev_cell};
+    use crate::difftest::hold_live;
     use crate::difftest::{DATA, Rng, fill};
     use crate::ssx3_ee;
     use ssx3_ee_rt::cpu::reg::{A0, A1, A2, A3, GP, RA, T0, T1, T2, T3, V0};
     use ssx3_ee_rt::cpu::sx;
+    use ssx3_game_base::world::World;
 
     /// The cache's sections, and a section's tables of instances, splines and kind 12.
     const WORLD_SETS: u32 = 0x08;
@@ -1108,6 +1110,7 @@ mod tests {
                 fill(c, &mut r, D, 0x1800 / 4);
 
                 put32(c, WORLD_CELL, WORLD);
+                hold_live::<World>(c, WORLD_CELL);
                 put32(c, WORLD.wrapping_add(WORLD_APP), APP);
                 put32(c, WORLD.wrapping_add(WORLD_SETS), SETS);
                 let id = r.next_u32();
