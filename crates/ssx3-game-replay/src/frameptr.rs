@@ -29,6 +29,7 @@ use ssx3_ee_rt::cpu::sx;
 use ssx3_ee_rt::funcs::GuestFn;
 use ssx3_game_base::race::{Ai, GameCamera, GameModule};
 use ssx3_game_base::tick;
+use ssx3_game_base::world::find_instance;
 
 type R<T> = Result<T, Unwound>;
 
@@ -70,8 +71,6 @@ const GAME_RIDERS: u32 = 0x84;
 const GAME_INSTANCES: u32 = 0x88;
 const RIDERS_COUNT: u32 = 0x0;
 const RIDERS_ARRAY: u32 = 0x4;
-/// `gp + 0x16c8`: the handle tables.
-const HANDLE_TABLES: u32 = 0x004a_47b8;
 /// The camera trigger manager (`0x4c5830`).
 const CAMERA_TRIGGER_MAN: u32 = 0x004c_5830;
 /// The nine replay cameras (`kReplayCameras`).
@@ -219,8 +218,7 @@ pub fn replay_stream_peek_int(c: &mut Cpu, this: u32) -> R<u32> {
 }
 
 /// `void* ReplayStream_ReadObjectRef(this)` (0x26eb48): read a 32-bit reference and resolve it:
-/// -1 is none; else the instance manager's resolver, else the two-level handle tables
-/// (`tables[id & 0xff]->+0x1c[id >> 8] >> 8 << 2`, or none).
+/// -1 is none; else the instance manager's resolver, else the instance the world has for it.
 pub fn replay_stream_read_object_ref(c: &mut Cpu, this: u32) -> R<u32> {
     framed(c, 0x30, |c, buf| {
         wr32(c, buf, 0xffff_ffff);
@@ -236,20 +234,7 @@ pub fn replay_stream_read_object_ref(c: &mut Cpu, this: u32) -> R<u32> {
         if found != 0 {
             return Ok(found);
         }
-        let tables = rd32(c, HANDLE_TABLES);
-        let tables = rd32(c, tables);
-        let row = rd32(c, tables.wrapping_add(8));
-        let row = rd32(c, row.wrapping_add((id & 0xff) << 2));
-        if row == 0 {
-            return Ok(0);
-        }
-        let column = rd32(c, row.wrapping_add(0x1c));
-        let entry = rd32(c, column.wrapping_add((id >> 8) << 2));
-        Ok(if entry >> 8 != 0 {
-            (entry >> 8) << 2
-        } else {
-            0
-        })
+        Ok(find_instance(c, id))
     })
 }
 
@@ -1187,11 +1172,10 @@ pub fn replay_set_controller_index(c: &mut Cpu, this: u32, index: u32) {
 }
 
 /// `void* ReplayStream_ReadNodeRef(stream, owner)` (0x26ec08): read an 8 byte `{ u32 id; u16
-/// type; }` record through the stream's virtual read; an id of -1 is no node (0). Else the id
-/// resolves through the two-level handle tables (`tables[id & 0xff]->+0x1c[id >> 8] >> 8 << 2`,
-/// none when the row or entry is empty) and the node (`owner` at `+0xc`, flags at `+0x8` keep
-/// `0xffff0300` and take `type & 0xfcff`) is updated. As the old body does, a missing node
-/// is written through address 0 (the stores at 0x8 and 0xc).
+/// type; }` record through the stream's virtual read; an id of -1 is no node (0). Else the node is
+/// the instance the world has for the id, and it is updated: `owner` at `+0xc`, flags at `+0x8`
+/// (keep `0xffff0300`, take `type & 0xfcff`). As the old body does, a missing node is written
+/// through address 0 (the stores at 0x8 and 0xc).
 pub fn replay_stream_read_node_ref(c: &mut Cpu, stream: u32, owner: u32) -> R<u32> {
     framed(c, 0x40, |c, rec| {
         wr32(c, rec, 0xffff_ffff);
@@ -1200,18 +1184,7 @@ pub fn replay_stream_read_node_ref(c: &mut Cpu, stream: u32, owner: u32) -> R<u3
         if id == 0xffff_ffff {
             return Ok(0);
         }
-        let tables = rd32(c, HANDLE_TABLES);
-        let tables = rd32(c, tables);
-        let row = rd32(c, tables.wrapping_add(8));
-        let row = rd32(c, row.wrapping_add((id & 0xff) << 2));
-        let mut node = 0;
-        if row != 0 {
-            let column = rd32(c, row.wrapping_add(0x1c));
-            let entry = rd32(c, column.wrapping_add((id >> 8) << 2));
-            if entry >> 8 != 0 {
-                node = (entry >> 8) << 2;
-            }
-        }
+        let node = find_instance(c, id);
         wr32(c, node.wrapping_add(0xc), owner);
         let flags = rd32(c, node.wrapping_add(8));
         let kind = c.lhu(rec + 4) as u32;
@@ -1487,6 +1460,8 @@ mod tests {
     use crate::sections;
     use std::ptr::addr_of_mut;
     use std::sync::atomic::AtomicUsize;
+
+    const THE_WORLD: u32 = 0x004a_47b8;
 
     /// A rider (`+0xa8`: its camera).
     const RIDER_CAMERA: u32 = 0xa8;
@@ -1778,7 +1753,7 @@ mod tests {
             arm(c);
             vtable(c, r, SELF);
             world(c, r, 0);
-            put32(c, HANDLE_TABLES, WORLD);
+            put32(c, THE_WORLD, WORLD);
             sections::install(c, r, seed, WORLD, |r, _, _| {
                 let x = r.next_u32() | 4;
                 pick(r, &[4, 0x03ff_fffc, x])
@@ -2531,7 +2506,7 @@ mod tests {
         store_v0!(t, a_read_node_ref);
         run2(o, t, 0x0026_ec08, 400, &|c, r, seed| {
             vtable(c, r, SELF);
-            put32(c, HANDLE_TABLES, WORLD);
+            put32(c, THE_WORLD, WORLD);
             for word in 0..0x40 {
                 put32(c, NODES + 4 * word, r.next_u32());
             }
