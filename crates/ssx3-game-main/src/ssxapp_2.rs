@@ -45,6 +45,7 @@ use ssx3_ee_rt::Cpu;
 use ssx3_ee_rt::cpu::{reg::*, sx};
 use ssx3_ee_rt::funcs::GuestFn;
 use ssx3_game_base::race::OcclusionMan;
+use ssx3_game_base::world::{Resource, world_resource};
 use ssx3_game_render::model_view::{Row, world_to_clip_matrix_value};
 
 type R<T> = Result<T, Unwound>;
@@ -189,10 +190,6 @@ const SRC_PATCH_HEAD: u32 = 0x24;
 const NODE_BOX_MIN: u32 = 0x68;
 const NODE_SPHERE: u32 = 0x50;
 
-/// `World_GetInstance` lookup chain (`HandleToModel` in `CrowdMan2d_BindInstanceFrame`).
-const WORLD_MANAGER: u32 = 0x00;
-const MANAGER_TABLES: u32 = 0x08;
-const TABLE_ENTRIES: u32 = 0x1c;
 const MODEL_SKEL: u32 = 0x80;
 const MODEL_POSE: u32 = 0x94;
 const SKEL_COUNT: u32 = 0x04;
@@ -700,32 +697,23 @@ pub fn crowd_man2d_save_state(c: &mut Cpu, this: u32, stream: u32) -> R<()> {
 /// `(model->pose + 4)[*(short*)(part->bones[bone])]`.
 pub fn crowd_man2d_bind_instance_frame(c: &mut Cpu, handle: u32, part: u64, bone: u64) -> R<()> {
     let world = call_full(c, WORLD_GET_INSTANCE, [0; 8])? as u32;
-    let manager = c.lw(world.wrapping_add(WORLD_MANAGER)) as u32;
-    let tables = c.lw(manager.wrapping_add(MANAGER_TABLES)) as u32;
-    let table = c.lw(tables.wrapping_add((handle & 0xff).wrapping_mul(4))) as u32;
-    if table != 0 {
-        let entries = c.lw(table.wrapping_add(TABLE_ENTRIES)) as u32;
-        let entry_index = (handle >> 8).wrapping_mul(4);
-        let word = c.lw(entries.wrapping_add(entry_index)) as u32;
-        let packed = word >> 8;
-        let model = sx(packed.wrapping_shl(2)) as u32;
-        if model != 0 {
-            let skel = c.lw(model.wrapping_add(MODEL_SKEL)) as u32;
-            let pose = c.lw(model.wrapping_add(MODEL_POSE)) as u32;
-            let count = c.lw(skel.wrapping_add(SKEL_COUNT));
-            let parts = c.lw(skel.wrapping_add(SKEL_PARTS)) as u32;
-            if (part as i64) < (count as i64) {
-                let part_ref = parts.wrapping_add((part as u32).wrapping_shl(4));
-                let p = c.lw(part_ref.wrapping_add(PART_REF_PART)) as u32;
-                let p_count = c.lw(p.wrapping_add(PART_COUNT));
-                if (bone as i64) < (p_count as i64) {
-                    let bones = c.lw(p.wrapping_add(PART_BONES)) as u32;
-                    let bone_word = c.lw(bones.wrapping_add((bone as u32).wrapping_shl(2))) as u32;
-                    let index = c.lh(bone_word) as u32;
-                    let dst = pose.wrapping_add(POSE_BONES);
-                    let slot = dst.wrapping_add(index.wrapping_shl(2));
-                    c.sw(slot, CROWD_POSE_BONE as u64);
-                }
+    let model = world_resource(c, world, Resource::Instance, handle);
+    if model != 0 {
+        let skel = c.lw(model.wrapping_add(MODEL_SKEL)) as u32;
+        let pose = c.lw(model.wrapping_add(MODEL_POSE)) as u32;
+        let count = c.lw(skel.wrapping_add(SKEL_COUNT));
+        let parts = c.lw(skel.wrapping_add(SKEL_PARTS)) as u32;
+        if (part as i64) < (count as i64) {
+            let part_ref = parts.wrapping_add((part as u32).wrapping_shl(4));
+            let p = c.lw(part_ref.wrapping_add(PART_REF_PART)) as u32;
+            let p_count = c.lw(p.wrapping_add(PART_COUNT));
+            if (bone as i64) < (p_count as i64) {
+                let bones = c.lw(p.wrapping_add(PART_BONES)) as u32;
+                let bone_word = c.lw(bones.wrapping_add((bone as u32).wrapping_shl(2))) as u32;
+                let index = c.lh(bone_word) as u32;
+                let dst = pose.wrapping_add(POSE_BONES);
+                let slot = dst.wrapping_add(index.wrapping_shl(2));
+                c.sw(slot, CROWD_POSE_BONE as u64);
             }
         }
     }
@@ -1038,6 +1026,9 @@ mod tests {
     use crate::ssx3_ee;
     use crate::ssxapp::{NASH_INSTANCE_BOX, NASH_INSTANCE_SPHERE, NASH_PATCH_BOX};
     use ssx3_ee_rt::cpu::reg::{A0, A1, A2, A3, GP, RA, T0, V0};
+
+    const MANAGER_TABLES: u32 = 0x08;
+    const TABLE_ENTRIES: u32 = 0x1c;
 
     /// This module's gate word and magic (`target/gate/native/n24/gates.tsv`, row `ssxapp_2`).
     const GATE: u32 = DATA + 0x35d0;

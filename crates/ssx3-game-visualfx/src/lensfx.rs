@@ -63,6 +63,7 @@ use ssx3_ee_rt::Cpu;
 use ssx3_ee_rt::cpu::{reg::*, sx};
 use ssx3_ee_rt::funcs::GuestFn;
 use ssx3_game_base::race::{Ai, GameModule, read_air_predictor, read_rider};
+use ssx3_game_base::world::find_patch;
 use ssx3_game_render::irradiance_samples::{
     Sample, add_value, read_sample, scale_in_place_value, write_sample,
 };
@@ -556,12 +557,6 @@ const OWNER_SECTION_KEY: u32 = 0x1bc;
 const SECTION_KIND: u32 = 0x24;
 const SECTION_KIND_EVENT: u32 = 6;
 
-/// World tables: `*gp[0x16c8]` is the world; its layer array is at `+8`; a layer's tile table
-/// at `+0xc`; a tile's surface index (byte) at `+0x155` and material index (short) at `+0x156`;
-/// the surface table (8-byte entries, kind word at `+0x24`) and material table (0x18-byte
-/// entries, kind word at `+0x3f0`) are at the world base.
-const WORLD_LAYERS: u32 = 8;
-const LAYER_TILES: u32 = 0xc;
 const TILE_SURFACE: u32 = 0x155;
 const TILE_MATERIAL: u32 = 0x156;
 const SURFACE_ENTRY_KIND: u32 = 0x24;
@@ -611,22 +606,6 @@ fn store_pair(c: &mut Cpu, at: u32, pair: &ColourPair) {
 
 fn colour_words(v: [FpuF32; 4]) -> [u32; 4] {
     v.map(|f| f.0)
-}
-
-/// The tile of the world's layer/tile tables for surface id `id` (0 when the layer or the tile
-/// is missing): `layer = layers[id & 0xff]`, `entry = layer.tiles[id >> 8]`, tile = `(entry >>
-/// 8) << 2`.
-fn surface_tile(c: &mut Cpu, id: u32) -> u32 {
-    let root = gp_word(c, GP_WORLD_TABLES);
-    let world = c.lw(root) as u32;
-    let layers = c.lw(world.wrapping_add(WORLD_LAYERS)) as u32;
-    let layer = c.lw(layers.wrapping_add((id & 0xff) << 2)) as u32;
-    if layer == 0 {
-        return 0;
-    }
-    let tiles = c.lw(layer.wrapping_add(LAYER_TILES)) as u32;
-    let entry = c.lw(tiles.wrapping_add((id >> 8) << 2)) as u32;
-    (entry >> 8) << 2
 }
 
 /// Whether the tile's surface and material are both of the painted kind (and the material index
@@ -682,7 +661,7 @@ fn lerp_factor(c: &mut Cpu, rider: u32, pair: &mut ColourPair, default: FpuF32) 
         let ratio = (rest - d).div(rest);
         return Ok(capped(ratio, cap));
     }
-    let tile = surface_tile(c, surface);
+    let tile = find_patch(c, surface);
     let [u, v] = read_air_predictor(c, board, |a| a.guess_land_patch_uv).map(FpuF32::from_f32);
     if let Some(colours) = world_painter_sample_surface_colours_value(c, tile, u, v)? {
         pair[..4].copy_from_slice(&colour_words(colours.scale));
@@ -878,7 +857,7 @@ pub fn world_painter_update_view(c: &mut Cpu, view: u64, x: FpuF32, y: FpuF32, z
     let tile = if id == u32::MAX {
         0
     } else {
-        let tile = surface_tile(c, id);
+        let tile = find_patch(c, id);
         if view == 0 {
             c.sw(gp_at(c, GP_LAYER_A), u64::from(id & 0xff));
             c.sw(gp_at(c, GP_LAYER_B), u64::from(id & 0xff));
