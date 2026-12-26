@@ -61,6 +61,12 @@ pub fn world_cache(c: &mut Cpu, world: u32) -> u32 {
     c.bus.read32(world)
 }
 
+/// The section cache of the loaded world.
+pub fn current_cache(c: &mut Cpu) -> u32 {
+    let world = current_world(c);
+    world_cache(c, world)
+}
+
 /// The address of entry `index` of a section's resources of one kind. 0 when the section has no
 /// table, or when the entry's address bits are 0. `section` and `index` are not checked: one past
 /// the row's count reads what follows it.
@@ -91,14 +97,14 @@ pub fn world_resource(c: &mut Cpu, world: u32, kind: Resource, handle: u32) -> u
 
 /// The instance `handle` names in the loaded world, or 0.
 pub fn find_instance(c: &mut Cpu, handle: u32) -> u32 {
-    let world = current_world(c);
-    world_resource(c, world, Resource::Instance, handle)
+    let cache = current_cache(c);
+    resource(c, cache, Resource::Instance, handle)
 }
 
 /// The patch `handle` names in the loaded world, or 0.
 pub fn find_patch(c: &mut Cpu, handle: u32) -> u32 {
-    let world = current_world(c);
-    world_resource(c, world, Resource::Patch, handle)
+    let cache = current_cache(c);
+    resource(c, cache, Resource::Patch, handle)
 }
 
 fn data_loaded(c: &mut Cpu, cache: u32, section: u32, hull: i16) -> bool {

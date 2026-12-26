@@ -31,8 +31,7 @@
 use crate::abi::{arg, arg64};
 use crate::call::{JOB_RA, Unwound, call_ptr, gcall};
 use crate::deadfadenode::{
-    GFX_VTABLE, GP_GRAPHICS, GP_WORLD, RENDER_FRAME, copy_global_matrix, instance_visible,
-    view_cull, with_stack, write_boxes,
+    GFX_VTABLE, GP_GRAPHICS, RENDER_FRAME, copy_global_matrix, view_cull, with_stack, write_boxes,
 };
 use crate::debouncenode::CrowdGroup3d;
 use crate::events::{deliver_event_here, event_due};
@@ -40,7 +39,7 @@ use crate::ps2f::{FpuF32, Vec4, VuF32, vu0_scratch};
 use ssx3_ee_rt::Cpu;
 use ssx3_ee_rt::cpu::{reg::*, sx};
 use ssx3_ee_rt::funcs::GuestFn;
-use ssx3_game_base::world::{Resource, world_resource};
+use ssx3_game_base::world::{Resource, current_cache, instance_loaded, world_resource};
 
 type R<T> = Result<T, Unwound>;
 type V4 = [VuF32; 4];
@@ -523,10 +522,9 @@ pub fn crowd_man3d_group_build_matrices(c: &mut Cpu, this_full: u64) -> R<()> {
 /// (`self+0x40`, `self+0x44`), `a2 = 0` and `t0 = 2`.
 pub fn conveyor_render(c: &mut Cpu, this: u32) -> R<()> {
     let gp = c.g[GP][0] as u32;
-    let cell = rd32(c, gp.wrapping_add(GP_WORLD));
     let inst = rd32(c, this.wrapping_add(NODE_INSTANCE));
-    let table = rd32(c, cell);
-    if !instance_visible(c, inst, table) {
+    let cache = current_cache(c);
+    if !instance_loaded(c, cache, inst) {
         return Ok(());
     }
     let gfx = rd32(c, gp.wrapping_add(GP_GRAPHICS));

@@ -63,7 +63,7 @@ use ssx3_ee_rt::Cpu;
 use ssx3_ee_rt::cpu::{reg::*, sx};
 use ssx3_ee_rt::funcs::GuestFn;
 use ssx3_game_base::race::{Ai, GameModule, read_air_predictor, read_rider};
-use ssx3_game_base::world::find_patch;
+use ssx3_game_base::world::{current_cache, find_patch, patch_loaded};
 use ssx3_game_render::irradiance_samples::{
     Sample, add_value, read_sample, scale_in_place_value, write_sample,
 };
@@ -539,7 +539,6 @@ const GP_EVENT_SECTIONS: i32 = 0xa6c;
 const GP_LAYER_A: i32 = 0x770;
 const GP_LAYER_B: i32 = 0xa7c;
 const GP_PENDING: i32 = 0xa68;
-const GP_WORLD_TABLES: i32 = 0x16c8;
 const GP_IRRADIANCE_FADE: i32 = 0xa80;
 /// `gp`-relative float literals (brightness scale and boost, lerp default/caps, fade threshold).
 const GP_BRIGHTNESS_SCALE: i32 = -0x3974;
@@ -556,13 +555,6 @@ const GAME_PLAYER_BLOCK: u32 = 0x84;
 const OWNER_SECTION_KEY: u32 = 0x1bc;
 const SECTION_KIND: u32 = 0x24;
 const SECTION_KIND_EVENT: u32 = 6;
-
-const TILE_SURFACE: u32 = 0x155;
-const TILE_MATERIAL: u32 = 0x156;
-const SURFACE_ENTRY_KIND: u32 = 0x24;
-const SURFACE_KIND_PAINTED: u32 = 6;
-const MATERIAL_ENTRY_KIND: u32 = 0x3f0;
-const MATERIAL_KIND_PAINTED: u32 = 3;
 
 /// The default and blend colour constants (16 bytes each).
 const DEFAULT_COLOURS: u32 = 0x004f_ab20;
@@ -606,24 +598,6 @@ fn store_pair(c: &mut Cpu, at: u32, pair: &ColourPair) {
 
 fn colour_words(v: [FpuF32; 4]) -> [u32; 4] {
     v.map(|f| f.0)
-}
-
-/// Whether the tile's surface and material are both of the painted kind (and the material index
-/// is not negative): when the sampler runs.
-fn tile_is_painted(c: &mut Cpu, tile: u32) -> bool {
-    let material = c.lh(tile.wrapping_add(TILE_MATERIAL)) as i64;
-    if material < 0 {
-        return false;
-    }
-    let root = gp_word(c, GP_WORLD_TABLES);
-    let base = c.lw(root) as u32;
-    let surface = c.lbu(tile.wrapping_add(TILE_SURFACE)) as u32;
-    let entry = base.wrapping_add(surface << 3);
-    if c.lw(entry.wrapping_add(SURFACE_ENTRY_KIND)) as u32 != SURFACE_KIND_PAINTED {
-        return false;
-    }
-    let entry = base.wrapping_add((material as u32).wrapping_mul(0x18));
-    c.lw(entry.wrapping_add(MATERIAL_ENTRY_KIND)) as u32 == MATERIAL_KIND_PAINTED
 }
 
 /// The lerp factor of the rider's board (the old `wp_lerp_factor`): the travel `span - pos`, a
@@ -707,7 +681,8 @@ fn surface_colours(c: &mut Cpu, rider: u32, tile: u32, record: u32) -> R<()> {
         c.sw(gp_at(c, GP_PENDING), 1);
         return Ok(());
     }
-    if tile == 0 || !tile_is_painted(c, tile) {
+    let cache = current_cache(c);
+    if tile == 0 || !patch_loaded(c, cache, tile) {
         // Not on a painted surface: blend toward the fixed colours.
         c.sw(gp_at(c, GP_PENDING), 1);
         let one = FpuF32::ONE.0;

@@ -32,7 +32,7 @@ use crate::events::{deliver_event_here, event_due};
 use ssx3_ee_rt::Cpu;
 use ssx3_ee_rt::cpu::{reg::*, sx};
 use ssx3_ee_rt::funcs::GuestFn;
-use ssx3_game_base::world::{Resource, world_resource};
+use ssx3_game_base::world::{Resource, current_cache, instance_loaded, world_resource};
 use ssx3_game_intersect::object_call_helpers::PathFollower;
 
 type R<T> = Result<T, Unwound>;
@@ -57,8 +57,6 @@ const WORLD_OBJ_CTOR_2: u32 = 0x0034_fb90;
 /// `gp + 0x2a90`: the crowd manager/table whose `+0x10d8` holds the renderer object.
 const GP_CROWD_TABLE: u32 = 0x2a90;
 const CROWD_TABLE_GRAPHICS: u32 = 0x10d8;
-/// `gp + 0x16c8`: the world pointer.
-const GP_WORLD: u32 = 0x16c8;
 /// An instance record's model definition pointer at `+0x80` and material list at `+0x94`.
 const INSTANCE_MODEL: u32 = 0x80;
 const INSTANCE_MATERIALS: u32 = 0x94;
@@ -118,11 +116,6 @@ const ITEM_DATA: u32 = 0x10;
 const ITEM_VALUE_OFFSET: u32 = 0x04;
 const SLOT_ID_OFFSET: u32 = 0x02;
 
-/// `CrowdMan3d_GroupRender` lookup/model flag layout.
-const MODEL_FLAG: u32 = 0x7d;
-const MODEL_TYPE: u32 = 0x7e;
-const WORLD_TYPE_OFFSET: u32 = 0x24;
-const WORLD_SLOT_OFFSET: u32 = 0x3f0;
 const RENDER_MULTI_DELTA: u32 = 0x2f8;
 const RENDER_MULTI_FN: u32 = 0x2fc;
 const RENDER_SINGLE_DELTA: u32 = 0x300;
@@ -584,24 +577,8 @@ pub fn crowd_man3d_group_render(c: &mut Cpu, this_full: u64) -> R<()> {
             let world = call_full(c, WORLD_GET_INSTANCE, [0; 8])? as u32;
             let model = world_resource(c, world, Resource::Instance, ref_full as u32);
             let model_full = sx(model);
-            let world_ptr = c.lw(gp.wrapping_add(GP_WORLD)) as u32;
-            let flag = c.lbu(model.wrapping_add(MODEL_FLAG)) as u64;
-            let world_obj2 = c.lw(world_ptr) as u32;
-            let loaded = if flag == 0xff {
-                true
-            } else {
-                let flag_addr = world_obj2.wrapping_add((flag as u32).wrapping_shl(3));
-                let type_flags = rd32(c, flag_addr.wrapping_add(WORLD_TYPE_OFFSET));
-                if (type_flags ^ 6) != 0 {
-                    false
-                } else {
-                    let model_type = c.lh(model.wrapping_add(MODEL_TYPE)) as i32;
-                    let scaled = model_type.wrapping_mul(0x18) as u32;
-                    let slot_addr = world_obj2.wrapping_add(scaled);
-                    let slot_val = c.lw(slot_addr.wrapping_add(WORLD_SLOT_OFFSET)) ^ 3;
-                    slot_val < 1
-                }
-            };
+            let cache = current_cache(c);
+            let loaded = instance_loaded(c, cache, model);
             if !loaded {
                 slot_index = slot_index.wrapping_add(1);
             } else {
@@ -804,6 +781,8 @@ mod tests {
     use ssx3_ee_rt::cpu::reg::{A0, A1, A2, A3, RA, T0, T1, T2, V0};
     use ssx3_ee_rt::cpu::sx;
     use ssx3_game_intersect::object_call_helpers::make_follower_live;
+
+    const GP_WORLD: u32 = 0x16c8;
 
     /// This module's gate word and magic (`target/gate/native/n22/gates.tsv` row `debouncenode_3`).
     const GATE: u32 = DATA + 0x2b50;
