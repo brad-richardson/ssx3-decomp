@@ -408,12 +408,11 @@ pub fn world_reset_sections(c: &mut Cpu) -> R<Option<u64>> {
                 st.next_section = next_section;
                 st.sub = 0;
                 st.count = count;
-                st.view = sx(world_cache(c, world));
+                st.view = cache;
                 stage = ResetStage::Sub;
                 continue;
             }
             ResetStage::Sub => {
-                let world = st.world_full as u32;
                 let section_byte = (st.section as u32) & 0xff;
                 let sub = st.sub;
                 let s0_low = section_byte | (sub as u32).wrapping_shl(8);
@@ -442,9 +441,7 @@ pub fn world_reset_sections(c: &mut Cpu) -> R<Option<u64>> {
                     mark_section_entry(c, a1_ptr);
                 }
                 if t0 {
-                    let view_reload = sx(world_cache(c, world));
                     st.sub = sub_next;
-                    st.view = view_reload;
                     if event_due(c) {
                         *c.state::<ResetSectionsState>() = st;
                         if back_edge_unwinds(c, RESET_SUB_HEAD) {

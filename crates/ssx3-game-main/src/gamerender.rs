@@ -369,11 +369,9 @@ pub fn game_view_man_update_split_screen(c: &mut Cpu, this: u32) -> R<()> {
         let game = c.lw(app2.wrapping_add(APP_GAME)) as u32;
         let world = c.read_object::<GameModule, _>(game, |g| g.world);
         let cache = world_cache(c, world);
-        c.sw(cache.wrapping_add(CACHE_SLOT_ACTIVE), 0);
-        let game2 = c.lw(app2.wrapping_add(APP_GAME)) as u32;
-        let world = c.read_object::<GameModule, _>(game2, |g| g.world);
-        let cache = world_cache(c, world);
-        c.sw(cache.wrapping_add(CACHE_SLOT_ACTIVE + CACHE_SLOT_STRIDE), 0);
+        let first = cache.wrapping_add(CACHE_SLOT_ACTIVE);
+        c.sw(first, 0);
+        c.sw(first.wrapping_add(CACHE_SLOT_STRIDE), 0);
     } else {
         let cam1 = c.lw(this.wrapping_add(GVM_CAMS + 4)) as u32;
         let app3 = read_gp32(c, GP_APP);

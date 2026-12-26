@@ -47,7 +47,7 @@ use ssx3_game_base::race::{
     read_air_predictor, read_algorithm_base, read_chase, read_rider, with_chase,
 };
 use ssx3_game_base::tick;
-use ssx3_game_base::world::{current_world, world_cache};
+use ssx3_game_base::world::current_cache;
 
 pub mod preview;
 
@@ -2708,10 +2708,8 @@ pub fn game_camera_update_stream_view(c: &mut Cpu, this: u32) -> R<()> {
     };
     c.f[12] = (r * fc(1.5)).0;
     let view = cam_word(c, this, |g| g.stream_focus_id as u32);
-    let world = current_world(c);
-    let cache = world_cache(c, world);
+    let cache = current_cache(c);
     wr32(c, cache.wrapping_add(view.wrapping_mul(0x50)) + 0x250, 1);
-    let cache = world_cache(c, world);
     let view = cam_word(c, this, |g| g.stream_focus_id as u32);
     // `cWorldCache_StreamerSetView(cache + 0x10, view, &this->eye, f12)`, with the eye by value.
     let eye = c.read_object::<GameCamera, _>(this, |g| g.eye.map(VuF32));
@@ -2719,7 +2717,6 @@ pub fn game_camera_update_stream_view(c: &mut Cpu, this: u32) -> R<()> {
     c.object::<GameCamera>(this).stream_ready = 0;
     framed(c, 0x70, |c, buf| {
         let view = cam_word(c, this, |g| g.stream_focus_id as u32);
-        let cache = world_cache(c, world);
         let found = gcall(
             c,
             STREAMER_VIEW_CLEARANCE,
