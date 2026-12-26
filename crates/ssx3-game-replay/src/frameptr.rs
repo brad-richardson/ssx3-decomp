@@ -1484,6 +1484,7 @@ mod tests {
     use super::*;
     use crate::difftest::fakes::{self, fall_back, hook};
     use crate::difftest::{DATA, Rng, elf_image};
+    use crate::sections;
     use std::ptr::addr_of_mut;
     use std::sync::atomic::AtomicUsize;
 
@@ -1508,11 +1509,7 @@ mod tests {
     const GAME: u32 = DATA + 0x3100;
     const LIST: u32 = DATA + 0x3200;
     const RIDERS: u32 = DATA + 0x3400;
-    const TABLES: u32 = DATA + 0x4000;
-    const LEVEL1: u32 = DATA + 0x4100;
-    const ROWS: u32 = DATA + 0x4200;
-    const ROW: u32 = DATA + 0x4300;
-    const COLUMN: u32 = DATA + 0x4400;
+    const WORLD: u32 = DATA + 0x4000;
     const MGR_CHAIN: u32 = DATA + 0x4800;
 
     macro_rules! store_v0 {
@@ -1777,27 +1774,19 @@ mod tests {
     fn replay_stream_read_object_ref_boundary() {
         store_v0!(o, ssx3_ee::s07::f_0026eb48__generated);
         store_v0!(t, a_read_object_ref);
-        run(o, t, 0x0026_eb48, 400, &|c, r, _| {
+        run(o, t, 0x0026_eb48, 400, &|c, r, seed| {
             arm(c);
             vtable(c, r, SELF);
             world(c, r, 0);
-            put32(c, HANDLE_TABLES, TABLES);
-            put32(c, TABLES, LEVEL1);
-            put32(c, LEVEL1 + 8, ROWS);
-            for k in 0..4 {
-                let row = if r.next_u32() % 4 == 0 { 0 } else { ROW };
-                put32(c, ROWS + 4 * k, row);
-            }
-            put32(c, ROW + 0x1c, COLUMN);
-            for j in 0..4 {
-                let x = r.next_u32();
-                let e = pick(r, &[0, 0xff, 0x100, 0x1234_5600, 0xffff_ff00, x]);
-                put32(c, COLUMN + 4 * j, e);
-            }
+            put32(c, HANDLE_TABLES, WORLD);
+            sections::install(c, r, seed, WORLD, |r, _, _| {
+                let x = r.next_u32() | 4;
+                pick(r, &[4, 0x03ff_fffc, x])
+            });
             let id = if r.next_u32() % 5 == 0 {
                 0xffff_ffff
             } else {
-                (r.next_u32() % 4) | ((r.next_u32() % 4) << 8)
+                sections::handle(seed)
             };
             put32(c, READ_ID, id);
             let answer = pick(r, &[0, 0, 0x0080_1230]);
@@ -2540,33 +2529,21 @@ mod tests {
     fn replay_stream_read_node_ref_boundary() {
         store_v0!(o, ssx3_ee::s07::f_0026ec08__generated);
         store_v0!(t, a_read_node_ref);
-        run2(o, t, 0x0026_ec08, 400, &|c, r, _| {
+        run2(o, t, 0x0026_ec08, 400, &|c, r, seed| {
             vtable(c, r, SELF);
-            put32(c, HANDLE_TABLES, TABLES);
-            put32(c, TABLES, LEVEL1);
-            put32(c, LEVEL1 + 8, ROWS);
-            for k in 0..4 {
-                let row = if r.next_u32() % 4 == 0 { 0 } else { ROW };
-                put32(c, ROWS + 4 * k, row);
+            put32(c, HANDLE_TABLES, WORLD);
+            for word in 0..0x40 {
+                put32(c, NODES + 4 * word, r.next_u32());
             }
-            put32(c, ROW + 0x1c, COLUMN);
-            for j in 0..4 {
-                let node = NODES + 0x40 * j;
-                let low = r.next_u32() & 0xff;
-                let entry = pick(
-                    r,
-                    &[((node >> 2) << 8) | low, ((node >> 2) << 8) | low, low],
-                );
-                put32(c, COLUMN + 4 * j, entry);
-                put32(c, node + 8, r.next_u32());
-                put32(c, node + 0xc, r.next_u32());
-            }
+            sections::install(c, r, seed, WORLD, |_, section, index| {
+                NODES + 0x10 * (4 * section + index)
+            });
             put32(c, 8, r.next_u32());
             put32(c, 0xc, r.next_u32());
             let id = if r.next_u32() % 5 == 0 {
                 0xffff_ffff
             } else {
-                (r.next_u32() % 4) | ((r.next_u32() % 4) << 8)
+                sections::handle(seed)
             };
             put32(c, READ_ID, id);
             let kind = r.next_u32();

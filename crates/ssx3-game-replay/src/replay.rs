@@ -837,6 +837,7 @@ mod tests {
     use super::*;
     use crate::difftest::fakes::{self, Map, fall_back, hook};
     use crate::difftest::{DATA, Rng, elf_image};
+    use crate::sections;
     use std::ptr::addr_of_mut;
     use std::sync::atomic::AtomicUsize;
 
@@ -877,11 +878,7 @@ mod tests {
     const AI_VT: u32 = DATA + 0x3c00;
     const DF_OBJ: u32 = DATA + 0x3d00;
     const DF_VT: u32 = DATA + 0x3e00;
-    const TABLES: u32 = DATA + 0x4000;
-    const LEVEL1: u32 = DATA + 0x4100;
-    const SETS: u32 = DATA + 0x4200;
-    const SET: u32 = DATA + 0x4300;
-    const REFS: u32 = DATA + 0x4400;
+    const WORLD: u32 = DATA + 0x4000;
 
     macro_rules! store_v0 {
         ($name:ident, $f:expr) => {
@@ -1540,26 +1537,18 @@ mod tests {
             0x0026_e340,
             SEEDS,
             map_read_dead,
-            &|c, r, _| {
+            &|c, r, seed| {
                 arm(c);
                 stream(c, r);
-                put32(c, HANDLE_TABLES, TABLES);
-                put32(c, TABLES, LEVEL1);
-                put32(c, LEVEL1 + 8, SETS);
-                for k in 0..4 {
-                    let set = if r.next_u32() % 4 == 0 { 0 } else { SET };
-                    put32(c, SETS + 4 * k, set);
-                }
-                put32(c, SET + 0x1c, REFS);
-                for j in 0..4 {
-                    let x = r.next_u32();
-                    let e = pick(r, &[0, 0xff, 0x100, 0x1234_5600, 0xffff_ff00, x]);
-                    put32(c, REFS + 4 * j, e);
-                }
+                put32(c, HANDLE_TABLES, WORLD);
+                sections::install(c, r, seed, WORLD, |r, _, _| {
+                    let x = r.next_u32() | 4;
+                    pick(r, &[4, 0x03ff_fffc, x])
+                });
                 let count = pick(r, &[0, 1, 2, 3, 0xffff_ffff]);
                 let mut words = vec![count];
-                for _ in 0..3 {
-                    words.push((r.next_u32() % 4) | ((r.next_u32() % 4) << 8));
+                for next in 0..3 {
+                    words.push(sections::handle(seed + 5 * next));
                 }
                 script(c, &words);
                 let this = r.next_u32();
