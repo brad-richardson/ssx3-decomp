@@ -40,6 +40,7 @@ use crate::ps2f::{FpuF32, Vec4, VuF32, vu0_scratch};
 use ssx3_ee_rt::Cpu;
 use ssx3_ee_rt::cpu::{reg::*, sx};
 use ssx3_ee_rt::funcs::GuestFn;
+use ssx3_game_base::world::{Resource, world_resource};
 
 type R<T> = Result<T, Unwound>;
 type V4 = [VuF32; 4];
@@ -90,8 +91,6 @@ const ENTRY_PARENT: u32 = 0x00;
 const ENTRY_FLAG: u32 = 0x08;
 const ENTRY_MATRIX: u32 = 0x0c;
 const ENTRY_STRIDE: u32 = 0x10;
-const WORLD_SETS: u32 = 0x08;
-const SET_REFS: u32 = 0x1c;
 const INST_SCALE: u32 = 0x84;
 const SRC_MATRIX: u32 = 0x90;
 const SRC_STRIDE: u32 = 0xd0;
@@ -425,19 +424,9 @@ pub fn crowd_man3d_group_build_matrices(c: &mut Cpu, this_full: u64) -> R<()> {
     let group = model_def;
     let list = rd32(c, group.wrapping_add(GROUP_LIST));
 
-    let cell = call_full(c, WORLD_GET_INSTANCE, [0; 8])? as u32;
-    let world = rd32(c, cell);
+    let world = call_full(c, WORLD_GET_INSTANCE, [0; 8])? as u32;
     let id = c.read_object::<CrowdGroup3d, _>(this, |g| g.model_id) as u32;
-    let sets = rd32(c, world.wrapping_add(WORLD_SETS));
-    let set = rd32(c, sets.wrapping_add((id & 0xff).wrapping_shl(2)));
-    let instance = if set == 0 {
-        0
-    } else {
-        let refs = rd32(c, set.wrapping_add(SET_REFS));
-        let ref_word = rd32(c, refs.wrapping_add((id >> 8).wrapping_shl(2)));
-        let model = (ref_word as u32) >> 8;
-        if model != 0 { model.wrapping_shl(2) } else { 0 }
-    };
+    let instance = world_resource(c, world, Resource::Instance, id);
     let scale = rdf(c, instance.wrapping_add(INST_SCALE));
 
     let count = c.lw(group.wrapping_add(GROUP_COUNT)) as i64;
@@ -613,6 +602,9 @@ mod tests {
     use crate::ssx3_ee;
     use ssx3_ee_rt::cpu::reg::{A0, A1, A3, RA, V0};
     use ssx3_ee_rt::cpu::sx;
+
+    const WORLD_SETS: u32 = 0x08;
+    const SET_REFS: u32 = 0x1c;
 
     /// This module's gate word and magic (`target/gate/native/n22/gates.tsv` row `debouncenode_4`).
     const GATE: u32 = DATA + 0x2b60;
