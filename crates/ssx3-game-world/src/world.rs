@@ -34,7 +34,9 @@ use crate::wscriptcache::read_cache;
 use ssx3_ee_rt::Cpu;
 use ssx3_ee_rt::cpu::{reg::*, sx};
 use ssx3_ee_rt::funcs::GuestFn;
-use ssx3_game_base::world::{World, world_cache, world_painter_man, world_script_cache};
+use ssx3_game_base::world::{
+    Resource, World, section_resource, world_cache, world_painter_man, world_script_cache,
+};
 use ssx3_game_bx::bxstring as bx;
 
 type R<T> = Result<T, Unwound>;
@@ -93,11 +95,9 @@ const SCRIPT_CACHE_ENTRIES: u32 = 0x04;
 const SCRIPT_ENTRY_STRIDE: u32 = 0xc;
 
 const VIEW_MAP: u32 = 0x00;
-const VIEW_TABLE: u32 = 0x08;
 const MAP_SECTIONS: u32 = 0x14;
 const SECTION_STRIDE: u32 = 0x58;
 const SECTION_SUB_COUNT: u32 = 0x26;
-const SECTION_TABLE_SUBS: u32 = 0x1c;
 const ENTRY_WORD8: u32 = 0x08;
 const ENTRY_MARK: u64 = 0x2;
 const ENTRY_UPPER_MASK: u64 = 0xffff_ffff_ffff_0000;
@@ -413,35 +413,14 @@ pub fn world_reset_sections(c: &mut Cpu) -> R<Option<u64>> {
                 continue;
             }
             ResetStage::Sub => {
-                let section_byte = (st.section as u32) & 0xff;
-                let sub = st.sub;
-                let s0_low = section_byte | (sub as u32).wrapping_shl(8);
-                let v0_j = s0_low >> 8;
-                let v1_off = sx(v0_j.wrapping_shl(2));
-                let table = c.lw((st.view as u32).wrapping_add(VIEW_TABLE)) as u32;
-                let a0_off = sx(section_byte.wrapping_shl(2));
-                let sub_next = sx((sub as u32).wrapping_add(1));
-                let a0 = sx((a0_off as u32).wrapping_add(table));
-                let t0 = (sub_next as i64) < st.count;
-                let entry_ptr = c.lw(a0 as u32) as u32;
-                let a1_ptr = if entry_ptr == 0 {
-                    0
-                } else {
-                    let subarr = c.lw(entry_ptr.wrapping_add(SECTION_TABLE_SUBS)) as u32;
-                    let elem = (v1_off as u32).wrapping_add(subarr);
-                    let word = c.lw(elem) as u32;
-                    let hi = word >> 8;
-                    if hi == 0 {
-                        0
-                    } else {
-                        sx(hi.wrapping_shl(2)) as u32
-                    }
-                };
-                if a1_ptr != 0 {
-                    mark_section_entry(c, a1_ptr);
+                let cache = st.view as u32;
+                let (section, sub) = (st.section as u32 & 0xff, st.sub as u32);
+                let entry = section_resource(c, cache, Resource::Instance, section, sub);
+                if entry != 0 {
+                    mark_section_entry(c, entry);
                 }
-                if t0 {
-                    st.sub = sub_next;
+                st.sub = sx(sub.wrapping_add(1));
+                if (st.sub as i64) < st.count {
                     if event_due(c) {
                         *c.state::<ResetSectionsState>() = st;
                         if back_edge_unwinds(c, RESET_SUB_HEAD) {
@@ -754,11 +733,13 @@ pub const TYPED: &[(u32, GuestFn, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::difftest::events::{drive, schedule, take_resumes};
     use crate::difftest::fakes::{self, fall_back, hook, prev_cell};
-    use crate::difftest::hold_live;
-    use crate::difftest::{DATA, GAME_GP, Rng};
+    use crate::difftest::{self, DATA, GAME_GP, Rng, hold_live};
     use crate::ssx3_ee;
     use ssx3_ee_rt::cpu::reg::{A0, A1, A2, A3, RA, V0};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
     use std::ptr::addr_of_mut;
 
     const WORLD_CACHE: u32 = 0x00;
@@ -777,6 +758,8 @@ mod tests {
     const CFG_RESIDENT: u32 = CFG + 4;
     /// Added to the section count (modulo 6) after each answer; 0 keeps the count.
     const CFG_COUNT_STEP: u32 = CFG + 8;
+    /// The callee whose answer makes an event due: 1 the section count, 2 the resident check.
+    const CFG_EVENT_AFTER: u32 = CFG + 0xc;
 
     // World_ctor / World_dtor fixtures.
     const CT_THIS: u32 = F + 0x1000;
@@ -802,6 +785,8 @@ mod tests {
     const G_DATA: u32 = F + 0xa000;
 
     // World_ResetSections fixtures.
+    const VIEW_TABLE: u32 = 0x08;
+    const SECTION_TABLE_SUBS: u32 = 0x1c;
     const R_WORLD: u32 = F + 0x1000;
     const R_A: u32 = F + 0x1100;
     const R_B: u32 = F + 0x1200;
@@ -934,6 +919,13 @@ mod tests {
         answer(c, 0);
     }
 
+    /// The next back edge finds an event due.
+    fn event_after(c: &mut Cpu, callee: u32) {
+        if c.bus.read32(CFG_EVENT_AFTER) == callee {
+            c.next_event = c.cycles;
+        }
+    }
+
     fn fake_get_section_count(c: &mut Cpu) {
         gated!(
             c,
@@ -945,6 +937,7 @@ mod tests {
         if step != 0 {
             put32(c, CFG_COUNT, (count + step) % 6);
         }
+        event_after(c, 1);
         answer(c, sx(count));
     }
 
@@ -956,6 +949,7 @@ mod tests {
         );
         let index = c.g[A1][0] as u32;
         let mask = c.bus.read32(CFG_RESIDENT);
+        event_after(c, 2);
         answer(c, ((mask >> (index & 31)) & 1) as u64);
     }
 
@@ -1037,6 +1031,7 @@ mod tests {
         c.g[RA][0] = sx(0x0040_0000u32.wrapping_add(8 * seed));
         c.bus.write64(RESULT, 0);
         put32(c, CFG_COUNT_STEP, 0);
+        put32(c, CFG_EVENT_AFTER, 0);
         arm(c);
         r
     }
@@ -1444,8 +1439,8 @@ mod tests {
     // high-byte section index with low-byte table indexing); resident false/true; section sub
     // count -1, 0, 1, 2, 3; table entry null/nonnull; sub-entry word 0, low-byte-only (high bits
     // zero), and encoded pointers with low byte 0, 1, 3 and 7; word8 marking with zero, all ones,
-    // 0x80000001 and random high-bit patterns; inner loop back edge (`t0` true). Event back edges
-    // are checked but never due at 60 Hz; non-entry resumes are not exercised.
+    // 0x80000001 and random high-bit patterns; inner loop back edge (another sub-entry). An event at
+    // each of the two loop heads, delivered with and without an unwind.
 
     pair_void!(
         old_world_reset_sections,
@@ -1615,6 +1610,46 @@ mod tests {
                 setup_reset_sections(c, seed);
             },
         );
+    }
+
+    /// Run to the end, and keep how often it was resumed at each head.
+    fn drive_reset(c: &mut Cpu, f: GuestFn) {
+        take_resumes();
+        drive(c, f);
+        let resumes = take_resumes();
+        for (at, head) in [(0, RESET_BODY_HEAD), (4, RESET_SUB_HEAD)] {
+            let count = resumes.get(&head).copied().unwrap_or(0);
+            put32(c, RESULT + at, count);
+            RESET_RESUMES.with(|r| *r.borrow_mut().entry(head).or_default() += count);
+        }
+    }
+
+    thread_local! {
+        static RESET_RESUMES: RefCell<BTreeMap<u32, u32>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    /// An event at either loop head: the walk goes on where it stopped.
+    #[test]
+    fn world_reset_sections_resumes() {
+        fakes::boundary(
+            |c| drive_reset(c, ssx3_ee::s13::f_003a6800__generated),
+            |c| drive_reset(c, a_world_reset_sections),
+            192,
+            &|c, seed| {
+                setup_reset_sections(c, seed % 96);
+                // The entry a walk of several goes on with.
+                set_sub(c, 1, 1, encoded(target_ptr(6), 1));
+                let mut r = Rng(0x3a_6800 ^ (seed as u64) << 20);
+                let gp = c.g[GP];
+                c.g[RA][0] = u64::from(difftest::RA);
+                schedule(c, &mut r, seed / 12, RESET_ENTRY);
+                c.g[GP] = gp;
+                c.next_event = u64::MAX;
+                put32(c, CFG_EVENT_AFTER, 1 + seed / 96);
+            },
+        );
+        let resumes = RESET_RESUMES.with(|r| r.take());
+        assert!(resumes.values().all(|&n| n > 0), "{resumes:x?}");
     }
 
     // --- World_GetSectionShutdownFuncCount. ----------------------------------------------------
